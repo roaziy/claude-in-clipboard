@@ -11,7 +11,7 @@ Fn  →  type "add a dark mode toggle to settings"  →  Enter  →  ⌘V
 ## Requirements
 
 - macOS 13 or later, Apple Silicon
-- [Claude Code](https://docs.claude.com/en/docs/claude-code) installed and logged in (`claude` works in your terminal)
+- [Claude Code](https://docs.claude.com/en/docs/claude-code). If it's missing, ClaudeClip offers to install the official build on first launch, then to log you in. No Terminal needed
 - VS Code
 
 ## Install
@@ -47,6 +47,7 @@ open build/ClaudeClip.app
 | Esc, tap Fn again, or click elsewhere | Cancels |
 | Double-tap Fn | Clears the clipboard |
 | Hold Fn (over 0.2 s) | Shows a preview of the clipboard under your pointer (nothing is pasted). Scroll it with the trackpad or mouse wheel. Release to hide it. Passwords copied from a password manager show as "Hidden" |
+| Hold Fn for 10 s | Opens the **Delete Claude Code and All Data** confirmations (same as the menu item) |
 
 The menu bar icon shows what's happening:
 
@@ -70,9 +71,21 @@ If an answer spans several files, they come as one block with a `// path/to/file
 
 Click the menu bar icon to see which project it will use (name and path) and which Claude account and plan are logged in.
 
+## Claude Code account
+
+All from the menu bar menu:
+
+| Item | What it does |
+| --- | --- |
+| Install Claude Code | Shown when `claude` isn't found. Runs the official installer (`curl -fsSL https://claude.ai/install.sh \| bash`) into `~/.local/bin` |
+| Log In with Browser… | Runs `claude auth login`. Sign in in the browser; if the page shows a code, paste it into the ClaudeClip box |
+| Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there |
+| Log Out | Forgets the pasted token and runs `claude auth logout` |
+| Delete Claude Code and All Data… | Asks twice, then logs out, deletes every session, setting, plugin and memory (`claude purge --all`, `~/.claude`, `~/.claude.json`) and uninstalls Claude Code (native, Homebrew or npm). Holding Fn for 10 s opens the same confirmations. Can't be undone |
+
 ## Privacy and safety
 
-- Runs `claude -p` locally with your own Claude Code login. No other servers.
+- Runs `claude -p` locally with your own Claude Code login. No other servers (Install Claude Code downloads from claude.ai, the official source).
 - Claude only gets read-only tools (`Read`, `Grep`, `Glob`). It can't edit files or run commands.
 - The project's `.claude/settings.json` (including hooks) is ignored (`--setting-sources user`), so a cloned repo can't run commands on your Mac.
 - Chats aren't saved (`--no-session-persistence`), so nothing appears in `claude --resume`.
