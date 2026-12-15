@@ -21,13 +21,14 @@ let wipeHoldTime = 5.0
 // Official native installer: https://docs.claude.com/en/docs/claude-code/setup
 let installScript = "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"
 
-// Logs out, deletes every session, setting and memory, then uninstalls whichever way Claude Code was installed.
+// Logs out, deletes ~/.claude.json (account info) and caches, then uninstalls whichever way Claude Code was installed.
+// Keeps ~/.claude: your sessions, history, settings, skills and plugins stay.
 // Exits 1 if a `claude` is still on the PATH afterwards.
 let wipeScript = """
-claude auth logout; claude purge --all --yes
+claude auth logout
 command -v brew >/dev/null && brew uninstall --cask claude-code
 command -v npm >/dev/null && npm uninstall -g @anthropic-ai/claude-code
-rm -rf ~/.claude ~/.claude.json*(N) ~/.local/bin/claude ~/.local/share/claude ~/.local/state/claude \
+rm -rf ~/.claude.json*(N) ~/.local/bin/claude ~/.local/share/claude ~/.local/state/claude \
   ~/.cache/claude ~/Library/Caches/claude-cli-nodejs
 rehash
 if p=$(command -v claude); then echo "Still installed at $p"; exit 1; fi
@@ -248,6 +249,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     lazy var loginItems = [item("Log In with Browser…", #selector(loginBrowser)),
                            item("Log In with Token…", #selector(loginToken))]
     lazy var logoutItem = item("Log Out", #selector(logout))
+    lazy var axItem = item("Turn On Accessibility…", #selector(askAccessibility))
     var modelItems: [NSMenuItem] = []
     // Aliases: Claude Code resolves them to the newest Opus / Sonnet, so this never goes stale.
     var model: String { UserDefaults.standard.string(forKey: "model") ?? "opus" }
@@ -280,6 +282,8 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         let menu = NSMenu()
         for item in [info, accountItem] { item.isEnabled = false }
         menu.addItem(info)
+        menu.addItem(axItem)
+        if #available(macOS 14.4, *) { axItem.subtitle = "Needed for the Fn key. Quit and reopen after" }
         menu.addItem(.separator())
         menu.addItem(projectItem)
         menu.addItem(accountItem)
@@ -296,7 +300,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         }
         menu.addItem(.separator())
         installItem.isHidden = true
-        for i in [installItem] + loginItems + [logoutItem, item("Delete Claude Code and All Data…", #selector(confirmWipe))] {
+        for i in [installItem] + loginItems + [logoutItem, item("Delete Claude Code…", #selector(confirmWipe))] {
             menu.addItem(i)
         }
         menu.addItem(.separator())
@@ -315,7 +319,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         editItem.submenu = edit
         NSApp.mainMenu = NSMenu()
         NSApp.mainMenu!.addItem(editItem)
-        refreshAccount(onLaunch: true) // first run: offers to install Claude Code, then to log in
+        refreshAccount() // no pop-ups: the menu shows Install / Log In when needed
 
         // ponytail: invisible by design (alpha 0). Set to 1 to debug the prompt box.
         panel.alphaValue = 0
@@ -368,10 +372,8 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         wipeLabel.frame = wipeCount.contentView!.bounds
         wipeCount.contentView!.addSubview(wipeLabel)
 
-        // Watching the Fn key system-wide needs Accessibility permission.
-        if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) {
-            info.title = "Grant Accessibility in System Settings, then relaunch"
-        }
+        // Watching the Fn key system-wide needs Accessibility. No pop-up at launch: the menu offers it when it's off.
+        axItem.isHidden = AXIsProcessTrusted()
         NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0) }
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0); return $0 }
         NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in self?.keyDown() }
@@ -562,6 +564,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     // MARK: Menu
 
     func menuWillOpen(_ m: NSMenu) {
+        axItem.isHidden = AXIsProcessTrusted()
         let recent = recentVSCodeFolders(), dir = currentProject(recent)
         let picked = UserDefaults.standard.string(forKey: "project")
         projectItem.title = "VS Code: " + (dir?.lastPathComponent ?? "no project found") + (picked == nil ? "" : " (picked)")
@@ -586,6 +589,11 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         for item in modelItems { item.state = item.representedObject as? String == model ? .on : .off }
     }
 
+    /// macOS's own prompt, only when asked: adds ClaudeClip to the Accessibility list and offers to open Settings.
+    @objc func askAccessibility() {
+        AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
     @objc func pickModel(_ item: NSMenuItem) {
         UserDefaults.standard.set(item.representedObject as? String, forKey: "model")
     }
@@ -595,7 +603,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         UserDefaults.standard.set(item.representedObject as? String, forKey: "project")
     }
 
-    func refreshAccount(onLaunch: Bool = false) {
+    func refreshAccount() {
         let token = TokenStore.get()
         launch(shell("exec claude auth status --json 2>/dev/null", token: token)) { code, out in
             let d = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
@@ -605,8 +613,6 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             self.installItem.isHidden = !missing
             for i in self.loginItems { i.isHidden = missing || loggedIn }
             self.logoutItem.isHidden = !loggedIn
-            guard onLaunch else { return }
-            if missing { self.offerInstall() } else if !loggedIn { self.offerLogin() }
         }
     }
 
@@ -626,13 +632,6 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         return a.runModal()
     }
 
-    func offerInstall() {
-        guard alert("Claude Code isn't installed",
-                    "ClaudeClip runs on Claude Code. Install the official version now? It goes in ~/.local/bin, no Terminal needed.",
-                    ["Install", "Later"]) == .alertFirstButtonReturn else { return }
-        install()
-    }
-
     @objc func install() {
         revert?.cancel()
         setIcon("hourglass")
@@ -641,17 +640,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             guard code == 0 else { return self.fail("Install failed: " + lastLine(out)) }
             NSSound(named: "Glass")?.play()
             self.flash("checkmark.circle", "Claude Code installed")
-            self.refreshAccount(onLaunch: true) // offers login next
-        }
-    }
-
-    func offerLogin() {
-        switch alert("Log in to Claude Code",
-                     "Sign in with your browser, or paste a long-lived token made with `claude setup-token`.",
-                     ["Browser", "Paste Token…", "Later"]) {
-        case .alertFirstButtonReturn: loginBrowser()
-        case .alertSecondButtonReturn: loginToken()
-        default: break
+            self.refreshAccount()
         }
     }
 
@@ -726,13 +715,11 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             a.addButton(withTitle: ok).hasDestructiveAction = true
             return a.runModal() == .alertSecondButtonReturn
         }
-        guard ask("Delete Claude Code and all its data?",
-                  "This logs out, deletes every Claude Code chat session, setting, plugin and memory " +
-                  "(~/.claude and ~/.claude.json), uninstalls Claude Code, then quits and deletes ClaudeClip itself. " +
-                  "Quit any open Claude Code sessions first.",
+        guard ask("Delete Claude Code?",
+                  "This logs out, deletes your account info (~/.claude.json), uninstalls Claude Code, then quits and " +
+                  "deletes ClaudeClip itself. Your sessions and settings in ~/.claude are kept.",
                   "Continue"),
-              ask("Are you sure?", "Everything Claude Code stored on this Mac will be gone. This can't be undone.",
-                  "Delete Everything") else { return }
+              ask("Are you sure?", "This can't be undone.", "Delete") else { return }
         wipe()
     }
 
