@@ -268,6 +268,9 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     let wipeCount = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 12, height: 14),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let wipeLabel = NSTextField(labelWithString: "")
+    let wifiDot = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 2, height: 2),
+                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    var wifiDotHide: DispatchWorkItem?
     var ghostTimer: DispatchWorkItem?
     var wipeTimer: Timer?
     var ghostWatch: Timer?
@@ -384,6 +387,13 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         wipeLabel.alignment = .center
         wipeLabel.frame = wipeCount.contentView!.bounds
         wipeCount.contentView!.addSubview(wipeLabel)
+
+        // Fn+Command feedback: 2×2 dot where the countdown shows, green = Wi-Fi on, red = off.
+        wifiDot.hasShadow = false
+        wifiDot.animationBehavior = .none
+        wifiDot.ignoresMouseEvents = true
+        wifiDot.level = .statusBar
+        wifiDot.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         // Watching the Fn key system-wide needs Accessibility. No pop-up at launch: the menu offers it when it's off.
         axItem.isHidden = AXIsProcessTrusted()
@@ -801,13 +811,25 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         wifiItem = item; wifiMenu = menu; wifiIcon = icon
     }
 
-    /// Fn+Command: the real Wi-Fi radio.
+    /// Fn+Command: the real Wi-Fi radio. Feedback is only a green/red dot, no icon change or sound.
     func toggleWiFi() {
         guard let i = CWWiFiClient.shared().interface() else { return fail("Wi-Fi: no Wi-Fi on this Mac") }
         let on = !i.powerOn()
         do { try i.setPower(on) } catch { return fail("Wi-Fi: " + error.localizedDescription) }
-        NSSound(named: "Tink")?.play()
-        flash(on ? "wifi" : "wifi.slash", on ? "Wi-Fi on" : "Wi-Fi off")
+        showWiFiDot(on ? .systemGreen : .systemRed)
+    }
+
+    /// 2×2 dot at the right end of the menu bar (centered where the Fn+Option countdown shows), for 0.5 s. Silent.
+    func showWiFiDot(_ color: NSColor) {
+        let mouse = NSEvent.mouseLocation
+        guard let f = (NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)?.frame else { return }
+        wifiDot.backgroundColor = color
+        wifiDot.setFrameOrigin(NSPoint(x: f.maxX - 9, y: f.maxY - NSStatusBar.system.thickness / 2 - 1))
+        wifiDot.orderFrontRegardless()
+        wifiDotHide?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.wifiDot.orderOut(nil) }
+        wifiDotHide = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: w)
     }
 
     func setIcon(_ name: String) {
