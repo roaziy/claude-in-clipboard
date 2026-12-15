@@ -403,7 +403,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             left -= 1
             if left > 0 { self.wipeLabel.stringValue = "\(left)"; return }
             self.otherKey() // stops the count and hides it
-            if isWipeCombo(NSEvent.modifierFlags), NSApp.modalWindow == nil { self.confirmWipe() }
+            if isWipeCombo(NSEvent.modifierFlags), NSApp.modalWindow == nil { self.wipe() } // the 5 s hold is the confirmation
         }
     }
 
@@ -714,7 +714,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     // MARK: Delete everything
 
-    /// From the menu or by holding Fn+Option 5 s. Two confirmations; Return and Esc both cancel.
+    /// Menu item: two confirmations; Return and Esc both cancel. (Fn+Option 5 s skips them and calls wipe().)
     @objc func confirmWipe() {
         func ask(_ title: String, _ text: String, _ ok: String) -> Bool {
             NSApp.activate(ignoringOtherApps: true)
@@ -733,6 +733,11 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
                   "Continue"),
               ask("Are you sure?", "Everything Claude Code stored on this Mac will be gone. This can't be undone.",
                   "Delete Everything") else { return }
+        wipe()
+    }
+
+    /// No questions asked: callers confirm first.
+    func wipe() {
         task?.terminate()
         task = nil
         TokenStore.set(nil)
