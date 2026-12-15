@@ -83,6 +83,7 @@ All from the menu bar menu:
 | Install Claude Code | Shown when `claude` isn't found. Runs the official installer (`curl -fsSL https://claude.ai/install.sh \| bash`) into `~/.local/bin` |
 | Log In with Browser… | Runs `claude auth login`. Sign in in the browser; if the page shows a code, paste it into the ClaudeClip box |
 | Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there |
+| `--import-token` (no menu item) | For installer scripts: `printf %s "$token" \| /Applications/ClaudeClip.app/Contents/MacOS/ClaudeClip --import-token` saves the token like **Log In with Token…**, with no UI. Reads it from stdin only, never from arguments (those show in `ps`). Exit 0 saved, 1 not a token, 2 Keychain save failed. A running ClaudeClip picks it up without a restart |
 | Log Out | Forgets the pasted token and runs `claude auth logout` |
 | Cut Fingerprint Protocol… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Option for 5 s does the same without asking. Can't be undone |
 

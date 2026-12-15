@@ -820,6 +820,21 @@ if CommandLine.arguments.contains("--selftest") {
 
 // NSApplication must exist before App() creates its status item and windows:
 // older macOS (14) aborts with "CGSConnectionByID ... is_initialized" otherwise.
+// Installer hand-off, no UI: `printf %s "$token" | ClaudeClip --import-token`.
+// Token from stdin only: arguments are visible to every user via `ps`. Never printed or logged.
+// Exit 0 saved, 1 not a token (nothing saved), 2 Keychain save failed. A running ClaudeClip reads the
+// Keychain on every prompt and menu open, so it picks the token up without a restart.
+if CommandLine.arguments.contains("--import-token") {
+    func die(_ msg: String, _ code: Int32) -> Never {
+        FileHandle.standardError.write(Data((msg + "\n").utf8))
+        exit(code)
+    }
+    let input = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+    guard let token = cleanToken(input) else { die("Not a Claude Code token", 1) }
+    guard TokenStore.set(token) else { die("Couldn't save the token to the Keychain", 2) }
+    exit(0)
+}
+
 signal(SIGPIPE, SIG_IGN) // writing to a claude that already exited must not kill the app
 let app = NSApplication.shared
 let delegate = App()
