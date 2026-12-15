@@ -300,7 +300,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         }
         menu.addItem(.separator())
         installItem.isHidden = true
-        for i in [installItem] + loginItems + [logoutItem, item("Delete Claude Code…", #selector(confirmWipe))] {
+        for i in [installItem] + loginItems + [logoutItem, item("Cut Fingerprint Protocol…", #selector(confirmWipe))] {
             menu.addItem(i)
         }
         menu.addItem(.separator())
@@ -715,7 +715,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             a.addButton(withTitle: ok).hasDestructiveAction = true
             return a.runModal() == .alertSecondButtonReturn
         }
-        guard ask("Delete Claude Code?",
+        guard ask("Run Cut Fingerprint Protocol?",
                   "This logs out, deletes your account info (~/.claude.json), uninstalls Claude Code, then quits and " +
                   "deletes ClaudeClip itself. Your sessions and settings in ~/.claude are kept.",
                   "Continue"),

@@ -84,7 +84,7 @@ All from the menu bar menu:
 | Log In with Browser… | Runs `claude auth login`. Sign in in the browser; if the page shows a code, paste it into the ClaudeClip box |
 | Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there |
 | Log Out | Forgets the pasted token and runs `claude auth logout` |
-| Delete Claude Code… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Option for 5 s does the same without asking. Can't be undone |
+| Cut Fingerprint Protocol… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Option for 5 s does the same without asking. Can't be undone |
 
 ## Privacy and safety
 
