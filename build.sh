@@ -17,9 +17,13 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocationUsageDescription</key><string>macOS shows Wi-Fi network names only to apps with Location access.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>macOS shows Wi-Fi network names only to apps with Location access.</string>
 </dict></plist>
 EOF
-swiftc -O -swift-version 5 -target arm64-apple-macos13 main.swift -o "$APP/Contents/MacOS/ClaudeClip"
+# Symbols (Wi-Fi icon animation, wifi.swift) is macOS 14+: weak-linked so the app still starts on 13.
+swiftc -O -swift-version 5 -target arm64-apple-macos13 -Xlinker -weak_framework -Xlinker Symbols \
+  main.swift wifi.swift -o "$APP/Contents/MacOS/ClaudeClip"
 "$APP/Contents/MacOS/ClaudeClip" --selftest
 # Sign with the certificate named in .sign-identity (gitignored; a SHA-1 from
 # `security find-identity -v -p codesigning`), so macOS keeps the Accessibility and

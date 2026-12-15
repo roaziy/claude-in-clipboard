@@ -4,6 +4,7 @@
 import Cocoa
 import ApplicationServices
 import Security
+import CoreWLAN
 
 let systemPrompt = """
 You run headless behind a clipboard hotkey. The user is coding in this project. \
@@ -17,6 +18,8 @@ the file path before each file's code. If the request is unclear, make the most 
 let holdTime = 0.2
 // Fn+Option held this long (no other key) opens the delete-everything confirmations.
 let wipeHoldTime = 5.0
+// Fn+Control held this long shows/hides the Wi-Fi look-alike item (a quick tap hides/shows ✨).
+let wifiItemHoldTime = 1.0
 
 // Official native installer: https://docs.claude.com/en/docs/claude-code/setup
 let installScript = "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"
@@ -157,14 +160,17 @@ struct TapDetector {
 
 let comboKeys: NSEvent.ModifierFlags = [.function, .option, .command, .control, .shift]
 
-/// Fn+Control down, then Control released within 0.5 s (Fn may stay held), no other key: toggles the menu bar icon.
+/// Fn+<key> down, then <key> released within 0.5 s (Fn may stay held), no other key. Fn+Control: hide/show the icon;
+/// Fn+Command: real Wi-Fi on/off.
 struct ComboTap {
+    let key: NSEvent.ModifierFlags
     var armedAt: Double?
+    init(_ key: NSEvent.ModifierFlags) { self.key = key }
     mutating func flags(_ f: NSEvent.ModifierFlags, at t: Double) -> Bool {
-        let m = f.intersection(comboKeys)
-        if m == [.function, .control] { armedAt = armedAt ?? t; return false }
-        guard m.isSubset(of: [.function, .control]) else { armedAt = nil; return false } // another modifier joined
-        guard !m.contains(.control), let a = armedAt else { return false }
+        let m = f.intersection(comboKeys), both = key.union(.function)
+        if m == both { armedAt = armedAt ?? t; return false }
+        guard m.isSubset(of: both) else { armedAt = nil; return false } // another modifier joined
+        guard !m.contains(key), let a = armedAt else { return false }
         armedAt = nil
         return t - a < 0.5
     }
@@ -266,7 +272,13 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     var wipeTimer: Timer?
     var ghostWatch: Timer?
     var tap = TapDetector()
-    var combo = ComboTap()
+    var combo = ComboTap(.control)   // Fn+Control tap: hide/show ✨ (held: the Wi-Fi item)
+    var wifiHoldTimer: DispatchWorkItem?
+    var wifiTap = ComboTap(.command) // Fn+Command: Wi-Fi on/off
+    // Second status item that looks like macOS Wi-Fi, with a replica Wi-Fi menu (wifi.swift). Exists only while shown.
+    var wifiItem: NSStatusItem?
+    var wifiMenu: AnyObject? // WiFiMenu, made on first show
+    var wifiIcon: AnyObject? // WiFiIcon
     var lastTap = 0.0
     var task: Process?
     var loginTask: Process?
@@ -308,6 +320,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         menu.addItem(NSMenuItem(title: "Quit ClaudeClip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         status.menu = menu
         setIcon(idleIcon)
+        if UserDefaults.standard.bool(forKey: "wifiItem") { setWiFiItem(true) }
 
         // Hidden Edit menu: without it ⌘V/⌘C/⌘A do nothing in the login and token fields (menu bar apps have no menu).
         let edit = NSMenu(title: "Edit")
@@ -391,6 +404,16 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             otherKey()
         }
         if combo.flags(e.modifierFlags, at: e.timestamp) { status.isVisible.toggle() } // macOS remembers it across launches
+        if wifiTap.flags(e.modifierFlags, at: e.timestamp) { toggleWiFi() }
+        // Fn+Control held 1 s: Wi-Fi item on/off. Too long for the tap above, so they never both fire.
+        if e.modifierFlags.intersection(comboKeys) == [.function, .control] {
+            let d = DispatchWorkItem { [weak self] in
+                guard let self, NSEvent.modifierFlags.intersection(comboKeys) == [.function, .control] else { return }
+                self.setWiFiItem(self.wifiItem == nil)
+            }
+            wifiHoldTimer = d
+            DispatchQueue.main.asyncAfter(deadline: .now() + wifiItemHoldTime, execute: d)
+        }
         // Fn+Option held 5 s with no other key: same two delete confirmations as the menu item.
         guard isWipeCombo(e.modifierFlags) else { return }
         var left = Int(wipeHoldTime)
@@ -411,12 +434,15 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     func keyDown() {
         combo.otherKey()
+        wifiTap.otherKey()
         otherKey()
     }
 
     func otherKey() { // Fn+arrow etc. is a shortcut, not a tap or a hold
         tap.otherKey()
         hideGhost()
+        wifiHoldTimer?.cancel() // any key or modifier change restarts the Fn+Control hold
+        wifiHoldTimer = nil
         wipeTimer?.invalidate() // any key or modifier change restarts the Fn+Option count
         wipeTimer = nil
         wipeCount.orderOut(nil)
@@ -755,6 +781,35 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     var idleIcon: String { task == nil ? "sparkles" : "hourglass" }
 
+    /// Fn+Control held: shows or hides the Wi-Fi look-alike item next to ✨ (remembered across launches).
+    /// Its icon starts off; its menu is claude-in-hide's replica of the system Wi-Fi menu (wifi.swift).
+    func setWiFiItem(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "wifiItem")
+        guard on else {
+            wifiItem.map(NSStatusBar.system.removeStatusItem)
+            wifiItem = nil; wifiIcon = nil
+            return
+        }
+        guard wifiItem == nil, #available(macOS 26, *) else { return } // its icon animates with macOS 26 symbol effects
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = "wifi" // keeps its place in the menu bar
+        let menu = (wifiMenu as? WiFiMenu) ?? WiFiMenu()
+        let icon = WiFiIcon(button: item.button!, state: menu.wifi.iconState)
+        menu.wifi.onChange = { icon.set(menu.wifi.iconState) }
+        item.button?.target = menu
+        item.button?.action = #selector(WiFiMenu.open(_:))
+        wifiItem = item; wifiMenu = menu; wifiIcon = icon
+    }
+
+    /// Fn+Command: the real Wi-Fi radio.
+    func toggleWiFi() {
+        guard let i = CWWiFiClient.shared().interface() else { return fail("Wi-Fi: no Wi-Fi on this Mac") }
+        let on = !i.powerOn()
+        do { try i.setPower(on) } catch { return fail("Wi-Fi: " + error.localizedDescription) }
+        NSSound(named: "Tink")?.play()
+        flash(on ? "wifi" : "wifi.slash", on ? "Wi-Fi on" : "Wi-Fi off")
+    }
+
     func setIcon(_ name: String) {
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "ClaudeClip")
         img?.isTemplate = true
@@ -796,7 +851,7 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(lastLine("") == "")
     precondition(isWipeCombo([.function, .option]) && isWipeCombo([.function, .option, .capsLock]))
     precondition(!isWipeCombo([.function]) && !isWipeCombo([.option]) && !isWipeCombo([.function, .option, .command]))
-    var c = ComboTap()
+    var c = ComboTap(.control)
     precondition(!c.flags([.function], at: 0) && !c.flags([.function, .control], at: 5))
     precondition(c.flags([.function], at: 5.1))                                             // Fn held, Ctrl tapped
     precondition(!c.flags([.function, .control], at: 5.5) && c.flags([.function], at: 5.6)) // again, Fn still held
@@ -809,6 +864,16 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(!c.flags([], at: 2.1))                                                    // Fn+Ctrl+key
     _ = c.flags([.function, .control], at: 3); _ = c.flags([.function, .control, .shift], at: 3.1)
     precondition(!c.flags([], at: 3.2))                                                    // Shift joined
+    var w = ComboTap(.command)
+    _ = w.flags([.function], at: 0); _ = w.flags([.function, .command], at: 0.1)
+    precondition(w.flags([.function], at: 0.2))                                             // Fn held, Cmd tapped
+    _ = w.flags([.function, .control], at: 1)
+    precondition(!w.flags([.function], at: 1.1))                                            // Ctrl is the other combo
+    let n = { (s: String, r: Int) in Net(ssid: s, rssi: r, secure: true) }
+    precondition(dedupe([n("a", -70), n("a", -50), n("", -40)]) == [n("a", -50)]) // strongest AP wins, unnamed dropped
+    let sp = split(nets: [n("x", -50), n("home", -60), n("b", -60), n("A", -70)], saved: ["work", "x"], current: "home")
+    precondition(sp.known.map(\.ssid) == ["home", "x"] && sp.other.map(\.ssid) == ["A", "b"]) // connected first; others by name
+    precondition(bars(-50) == 1 && bars(-75) == 0.34 && bars(-90) == 0)
     var t = TapDetector()
     precondition(!t.fn(down: true, at: 0) && t.fn(down: false, at: 0.1))   // quick tap
     precondition(!t.fn(down: true, at: 1) && !t.fn(down: false, at: 1.6))  // held too long

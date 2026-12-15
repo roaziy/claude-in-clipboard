@@ -48,6 +48,8 @@ open build/ClaudeClip.app
 | Double-tap Fn | Clears the clipboard |
 | Hold Fn (over 0.2 s) | Shows a preview of the clipboard under your pointer (nothing is pasted). Scroll it with the trackpad or mouse wheel. Release to hide it. Passwords copied from a password manager show as "Hidden" |
 | Hold Fn, tap Control (or tap both) | Hides the menu bar icon; do it again to show it. It stays hidden after a restart until you tap again |
+| Hold Fn+Control for 1 s | Adds a second menu bar icon that looks like macOS's Wi-Fi (shown as off); hold again to remove it. ✨ stays as it is. Clicking it opens a replica of the system Wi-Fi menu: the switch only changes the look, network rows join real saved or open networks. The first click asks for Location, because macOS only gives network names to apps that have it. macOS 26 or later. Remembered across restarts |
+| Hold Fn, tap Command (or tap both) | Turns your Mac's real Wi-Fi off or on |
 | Hold Fn+Option for 5 s | **Logs out and deletes Claude Code and ClaudeClip at once, with no confirmation.** Sessions in `~/.claude` are kept. A tiny red 5…1 countdown shows at the right end of the menu bar; let go before it ends to cancel |
 
 The menu bar icon shows what's happening:
@@ -108,7 +110,8 @@ All from the menu bar menu:
 
 | File | What |
 | --- | --- |
-| `main.swift` | The whole app |
+| `main.swift` | The app |
+| `wifi.swift` | The Wi-Fi look-alike icon and menu (from claude-in-hide) |
 | `build.sh` | Builds `build/ClaudeClip.app`, runs the self-test, signs it ad hoc |
 | `.github/workflows/release.yml` | Builds and publishes a release on every push to `main` |
 
