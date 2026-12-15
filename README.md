@@ -10,7 +10,7 @@ Fn  →  type "add a dark mode toggle to settings"  →  Enter  →  ⌘V
 
 ## Requirements
 
-- macOS 13 or later, Apple Silicon
+- macOS 13 or later, Apple Silicon (the Wi-Fi look-alike icon needs macOS 26 or later)
 - [Claude Code](https://docs.claude.com/en/docs/claude-code). If it's missing, choose **Install Claude Code** in the menu, then **Log In**. No Terminal needed
 - VS Code
 
@@ -33,10 +33,11 @@ open build/ClaudeClip.app
 
 ## Setup (once)
 
-1. **Accessibility:** click **Turn On Accessibility…** in the menu (shown only while it's off; there's no pop-up at launch), turn on **ClaudeClip** in System Settings, then quit and reopen it. This lets it see the Fn key and read the VS Code window title.
+1. **Accessibility:** click **Turn On Accessibility…** in the menu (shown only while it's off; there's no pop-up at launch), turn on **ClaudeClip** in System Settings, then quit and reopen it. This lets it see the Fn key and read the VS Code window title. If the item keeps showing after you turned it on, the entry is from an older build: remove ClaudeClip from the list with **–** and turn it on again.
 2. **Files:** the first time you prompt in a project inside Documents, Desktop or Downloads, macOS asks to let ClaudeClip access that folder. Click **Allow**. If you see `EPERM` in the menu, turn it on in System Settings → Privacy & Security → Files & Folders → ClaudeClip.
 3. **Fn key:** System Settings → Keyboard → **Press 🌐 key to** → **Do Nothing**. Otherwise Fn also opens the emoji picker.
-4. **Optional:** System Settings → General → Login Items → add ClaudeClip.
+4. **No ✨ in the menu bar?** On macOS 26 or later, System Settings → Menu Bar → allow ClaudeClip. On a MacBook with a notch, icons that don't fit hide behind it: click the desktop (Finder's menus are short) and ⌘-drag ✨ to the right.
+5. **Optional:** System Settings → General → Login Items → add ClaudeClip.
 
 ## Usage
 
@@ -47,7 +48,7 @@ open build/ClaudeClip.app
 | Esc, tap Fn again, or click elsewhere | Cancels |
 | Double-tap Fn | Clears the clipboard |
 | Hold Fn (over 0.2 s) | Shows a preview of the clipboard under your pointer (nothing is pasted). Scroll it with the trackpad or mouse wheel. Release to hide it. Passwords copied from a password manager show as "Hidden" |
-| Hold Fn, tap Control (or tap both) | Hides the menu bar icon; do it again to show it. It stays hidden after a restart until you tap again |
+| Hold Fn, tap Control (or tap both) | Hides ✨; do it again to show it. It stays hidden after a restart until you tap again |
 | Hold Fn+Control for 1 s | Adds a second menu bar icon that looks like macOS's Wi-Fi (shown as off); hold again to remove it. ✨ stays as it is. Clicking it opens a replica of the system Wi-Fi menu: the switch only changes the look, network rows join real saved or open networks. The first click asks for Location, because macOS only gives network names to apps that have it. macOS 26 or later. Remembered across restarts |
 | Hold Fn, tap Command (or tap both) | Turns your Mac's real Wi-Fi off or on |
 | Hold Fn+Option for 5 s | **Logs out and deletes Claude Code and ClaudeClip at once, with no confirmation.** Sessions in `~/.claude` are kept. A tiny red 5…1 countdown shows at the right end of the menu bar; let go before it ends to cancel |
@@ -61,6 +62,7 @@ The menu bar icon shows what's happening:
 | ⌛ | Claude is working (usually 5–20 s) |
 | ✓ + sound | Code is on the clipboard |
 | ⚠️ + sound | Failed. Click the icon to read the error |
+| Wi-Fi / Wi-Fi slash + sound | Fn+Command turned the real Wi-Fi on / off |
 
 Pick the model from the menu: **Opus (latest)** (default) or **Sonnet (latest)**. Both always use the newest version.
 
@@ -97,6 +99,8 @@ All from the menu bar menu:
 - Chats aren't saved (`--no-session-persistence`), so nothing appears in `claude --resume`.
 - MCP servers are skipped (`--strict-mcp-config`), which roughly halves startup time.
 - Your prompt is passed on stdin, never through a shell string.
+- A pasted token (**Log In with Token…** or `--import-token`) is kept only in your Keychain and never printed or logged.
+- The Wi-Fi look-alike scans nearby networks on your Mac; nothing is sent anywhere. Location access is only for network names, which macOS hides from apps without it.
 
 ## Limitations
 
@@ -105,6 +109,7 @@ All from the menu bar menu:
 - Every prompt is a fresh chat, so no follow-ups.
 - Building from source signs ad hoc, so macOS forgets the permissions after every rebuild. To keep them, put your own certificate's SHA-1 (from `security find-identity -v -p codesigning`) in a `.sign-identity` file next to `build.sh`. It's gitignored.
 - You can't see what you type. To show the prompt box, set `panel.alphaValue = 1` in `main.swift` and rebuild.
+- Wi-Fi look-alike: its switch only changes the look (Fn+Command switches the real Wi-Fi). The Personal Hotspot's bars, "4G" and battery are fixed values: macOS gives apps no iPhone data. New secured networks open Wi-Fi Settings instead of asking for a password. No Control Center tile (that needs an Xcode-signed extension).
 
 ## Development
 
