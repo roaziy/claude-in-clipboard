@@ -47,7 +47,8 @@ open build/ClaudeClip.app
 | Esc, tap Fn again, or click elsewhere | Cancels |
 | Double-tap Fn | Clears the clipboard |
 | Hold Fn (over 0.2 s) | Shows a preview of the clipboard under your pointer (nothing is pasted). Scroll it with the trackpad or mouse wheel. Release to hide it. Passwords copied from a password manager show as "Hidden" |
-| Hold Fn for 10 s | Opens the **Delete Claude Code and All Data** confirmations (same as the menu item) |
+| Hold Fn, tap Control (or tap both) | Hides the menu bar icon; do it again to show it. It stays hidden after a restart until you tap again |
+| Hold Fn+Option for 5 s | Opens the **Delete Claude Code and All Data** confirmations (same as the menu item). A tiny red 5…1 countdown shows at the right end of the menu bar |
 
 The menu bar icon shows what's happening:
 
@@ -71,6 +72,8 @@ If an answer spans several files, they come as one block with a `// path/to/file
 
 Click the menu bar icon to see which project it will use (name and path) and which Claude account and plan are logged in.
 
+To pick the project yourself, hover **VS Code: …** in the menu. It lists the project of every open VS Code window; choose one and every prompt goes there (the menu shows **(picked)**) until you choose **Automatic (focused window)** again. Windows on other Spaces don't show up in the list; switch to their Space first.
+
 ## Claude Code account
 
 All from the menu bar menu:
@@ -81,7 +84,7 @@ All from the menu bar menu:
 | Log In with Browser… | Runs `claude auth login`. Sign in in the browser; if the page shows a code, paste it into the ClaudeClip box |
 | Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there |
 | Log Out | Forgets the pasted token and runs `claude auth logout` |
-| Delete Claude Code and All Data… | Asks twice, then logs out, deletes every session, setting, plugin and memory (`claude purge --all`, `~/.claude`, `~/.claude.json`) and uninstalls Claude Code (native, Homebrew or npm). Holding Fn for 10 s opens the same confirmations. Can't be undone |
+| Delete Claude Code and All Data… | Asks twice, then logs out, deletes every session, setting, plugin and memory (`claude purge --all`, `~/.claude`, `~/.claude.json`) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). Holding Fn+Option for 5 s opens the same confirmations. Can't be undone |
 
 ## Privacy and safety
 

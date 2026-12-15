@@ -15,8 +15,8 @@ the file path before each file's code. If the request is unclear, make the most 
 
 // Fn released sooner = tap; held longer = clipboard ghost. Raise it if slow taps open the ghost instead of the prompt.
 let holdTime = 0.2
-// Fn held this long (no other key) opens the delete-everything confirmations.
-let wipeHoldTime = 10.0
+// Fn+Option held this long (no other key) opens the delete-everything confirmations.
+let wipeHoldTime = 5.0
 
 // Official native installer: https://docs.claude.com/en/docs/claude-code/setup
 let installScript = "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"
@@ -51,12 +51,23 @@ func stripFences(_ s: String) -> String {
     return lines.joined(separator: "\n")
 }
 
-/// VS Code titles look like "● App.tsx — my-app". Match a title part to a folder name, else newest folder.
-func pickProject(windowTitle: String?, recent: [URL]) -> URL? {
+/// VS Code titles look like "● App.tsx — my-app". The folder whose name is one of the title's parts.
+func matchProject(_ windowTitle: String?, _ recent: [URL]) -> URL? {
     let parts = Set((windowTitle ?? "")
         .components(separatedBy: " — ").flatMap { $0.components(separatedBy: " - ") }
         .map { $0.trimmingCharacters(in: .whitespaces) })
-    return recent.first { parts.contains($0.lastPathComponent) } ?? recent.first
+    return recent.first { parts.contains($0.lastPathComponent) }
+}
+
+/// Match the focused window's title, else newest folder.
+func pickProject(windowTitle: String?, recent: [URL]) -> URL? {
+    matchProject(windowTitle, recent) ?? recent.first
+}
+
+/// Projects of all open VS Code windows, in window order, each once.
+func openProjects(_ titles: [String], _ recent: [URL]) -> [URL] {
+    var seen = Set<URL>()
+    return titles.compactMap { matchProject($0, recent) }.filter { seen.insert($0).inserted }
 }
 
 /// Menu line from `claude auth status --json`.
@@ -143,6 +154,27 @@ struct TapDetector {
     mutating func otherKey() { downAt = nil }
 }
 
+let comboKeys: NSEvent.ModifierFlags = [.function, .option, .command, .control, .shift]
+
+/// Fn+Control down, then Control released within 0.5 s (Fn may stay held), no other key: toggles the menu bar icon.
+struct ComboTap {
+    var armedAt: Double?
+    mutating func flags(_ f: NSEvent.ModifierFlags, at t: Double) -> Bool {
+        let m = f.intersection(comboKeys)
+        if m == [.function, .control] { armedAt = armedAt ?? t; return false }
+        guard m.isSubset(of: [.function, .control]) else { armedAt = nil; return false } // another modifier joined
+        guard !m.contains(.control), let a = armedAt else { return false }
+        armedAt = nil
+        return t - a < 0.5
+    }
+    mutating func otherKey() { armedAt = nil }
+}
+
+/// Exactly Fn+Option down (Caps Lock and the like ignored): the delete-everything shortcut.
+func isWipeCombo(_ f: NSEvent.ModifierFlags) -> Bool {
+    f.intersection(comboKeys) == [.function, .option]
+}
+
 // MARK: - VS Code lookup
 
 /// Folders VS Code has opened, newest first (from its per-workspace storage).
@@ -171,6 +203,29 @@ func vscodeWindowTitle() -> String? {
           let w = win else { return nil }
     AXUIElementCopyAttributeValue(w as! AXUIElement, kAXTitleAttribute as CFString, &title)
     return title as? String
+}
+
+/// Titles of every VS Code window. ponytail: macOS only lists windows on the current Space (and minimized ones).
+func vscodeWindowTitles() -> [String] {
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.VSCode").first
+    else { return [] }
+    var wins: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
+                                        kAXWindowsAttribute as CFString, &wins) == .success,
+          let list = wins as? [AXUIElement] else { return [] }
+    return list.compactMap { w in
+        var t: CFTypeRef?
+        AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t)
+        return t as? String
+    }
+}
+
+/// The project picked in the menu while its folder exists, else the focused VS Code window's.
+func currentProject(_ recent: [URL] = recentVSCodeFolders()) -> URL? {
+    if let p = UserDefaults.standard.string(forKey: "project"), FileManager.default.fileExists(atPath: p) {
+        return URL(fileURLWithPath: p)
+    }
+    return pickProject(windowTitle: vscodeWindowTitle(), recent: recent)
 }
 
 // MARK: - App
@@ -202,10 +257,14 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     let ghost = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let ghostScroll = NSTextView.scrollableTextView()
     let ghostFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    let wipeCount = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 12, height: 14),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let wipeLabel = NSTextField(labelWithString: "")
     var ghostTimer: DispatchWorkItem?
-    var wipeTimer: DispatchWorkItem?
+    var wipeTimer: Timer?
     var ghostWatch: Timer?
     var tap = TapDetector()
+    var combo = ComboTap()
     var lastTap = 0.0
     var task: Process?
     var loginTask: Process?
@@ -219,7 +278,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let menu = NSMenu()
-        for item in [info, projectItem, accountItem] { item.isEnabled = false }
+        for item in [info, accountItem] { item.isEnabled = false }
         menu.addItem(info)
         menu.addItem(.separator())
         menu.addItem(projectItem)
@@ -295,26 +354,70 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         ghost.contentView!.addSubview(ghostScroll)
 
+        // Fn+Option feedback: tiny red 5…1 countdown at the right end of the menu bar.
+        wipeCount.isOpaque = false
+        wipeCount.backgroundColor = .clear
+        wipeCount.hasShadow = false
+        wipeCount.animationBehavior = .none
+        wipeCount.ignoresMouseEvents = true
+        wipeCount.level = .statusBar
+        wipeCount.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        wipeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+        wipeLabel.textColor = .systemRed
+        wipeLabel.alignment = .center
+        wipeLabel.frame = wipeCount.contentView!.bounds
+        wipeCount.contentView!.addSubview(wipeLabel)
+
         // Watching the Fn key system-wide needs Accessibility permission.
         if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) {
             info.title = "Grant Accessibility in System Settings, then relaunch"
         }
         NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0) }
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0); return $0 }
-        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in self?.otherKey() }
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] in self?.otherKey(); return $0 }
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in self?.keyDown() }
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] in self?.keyDown(); return $0 }
     }
 
     func flags(_ e: NSEvent) {
-        guard e.keyCode == 63 else { otherKey(); return } // 63 = Fn / Globe
-        let down = e.modifierFlags.contains(.function)
-        if down { scheduleGhost() } else { hideGhost() }
-        if tap.fn(down: down, at: e.timestamp) { onTap(at: e.timestamp) }
+        if e.keyCode == 63 { // 63 = Fn / Globe
+            let down = e.modifierFlags.contains(.function)
+            if down { scheduleGhost() } else { hideGhost() }
+            if tap.fn(down: down, at: e.timestamp) { onTap(at: e.timestamp) }
+            // Fn with Option/Control/…: a shortcut (delete, hide icon), not a tap or a hold
+            if !e.modifierFlags.intersection(comboKeys).subtracting(.function).isEmpty { otherKey() }
+        } else {
+            otherKey()
+        }
+        if combo.flags(e.modifierFlags, at: e.timestamp) { status.isVisible.toggle() } // macOS remembers it across launches
+        // Fn+Option held 5 s with no other key: same two delete confirmations as the menu item.
+        guard isWipeCombo(e.modifierFlags) else { return }
+        var left = Int(wipeHoldTime)
+        wipeLabel.stringValue = "\(left)"
+        let mouse = NSEvent.mouseLocation
+        if let f = (NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)?.frame {
+            wipeCount.setFrameOrigin(NSPoint(x: f.maxX - 14, y: f.maxY - (NSStatusBar.system.thickness + 14) / 2))
+            wipeCount.orderFrontRegardless()
+        }
+        wipeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            left -= 1
+            if left > 0 { self.wipeLabel.stringValue = "\(left)"; return }
+            self.otherKey() // stops the count and hides it
+            if isWipeCombo(NSEvent.modifierFlags), NSApp.modalWindow == nil { self.confirmWipe() }
+        }
+    }
+
+    func keyDown() {
+        combo.otherKey()
+        otherKey()
     }
 
     func otherKey() { // Fn+arrow etc. is a shortcut, not a tap or a hold
         tap.otherKey()
         hideGhost()
+        wipeTimer?.invalidate() // any key or modifier change restarts the Fn+Option count
+        wipeTimer = nil
+        wipeCount.orderOut(nil)
     }
 
     // MARK: Ghost
@@ -324,15 +427,6 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         let w = DispatchWorkItem { [weak self] in self?.showGhost() }
         ghostTimer = w
         DispatchQueue.main.asyncAfter(deadline: .now() + holdTime, execute: w)
-        // Still holding Fn after 10 s, no other key: shortcut to the same two delete confirmations as the menu.
-        wipeTimer?.cancel()
-        let x = DispatchWorkItem { [weak self] in
-            guard NSEvent.modifierFlags.contains(.function), NSApp.modalWindow == nil else { return }
-            self?.hideGhost()
-            self?.confirmWipe()
-        }
-        wipeTimer = x
-        DispatchQueue.main.asyncAfter(deadline: .now() + wipeHoldTime, execute: x)
     }
 
     func showGhost() {
@@ -367,8 +461,6 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     func hideGhost() {
         ghostTimer?.cancel()
         ghostTimer = nil
-        wipeTimer?.cancel()
-        wipeTimer = nil
         ghostWatch?.invalidate()
         ghostWatch = nil
         ghost.orderOut(nil)
@@ -419,7 +511,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     // MARK: Claude
 
     func run(_ prompt: String) {
-        guard let dir = pickProject(windowTitle: vscodeWindowTitle(), recent: recentVSCodeFolders()) else {
+        guard let dir = currentProject() else {
             return fail("No VS Code project found")
         }
         task?.terminate() // ponytail: a new prompt replaces a running one
@@ -470,15 +562,37 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     // MARK: Menu
 
     func menuWillOpen(_ m: NSMenu) {
-        let dir = pickProject(windowTitle: vscodeWindowTitle(), recent: recentVSCodeFolders())
-        projectItem.title = "VS Code: " + (dir?.lastPathComponent ?? "no project found")
+        let recent = recentVSCodeFolders(), dir = currentProject(recent)
+        let picked = UserDefaults.standard.string(forKey: "project")
+        projectItem.title = "VS Code: " + (dir?.lastPathComponent ?? "no project found") + (picked == nil ? "" : " (picked)")
         if #available(macOS 14.4, *) { projectItem.subtitle = dir.map { ($0.path as NSString).abbreviatingWithTildeInPath } }
+        // Submenu: Automatic (focused window), then every open VS Code window's project.
+        let sub = NSMenu()
+        let auto = item("Automatic (focused window)", #selector(pickFolder(_:)))
+        auto.state = picked == nil ? .on : .off
+        sub.addItem(auto)
+        sub.addItem(.separator())
+        var folders = openProjects(vscodeWindowTitles(), recent)
+        if let d = dir, picked != nil, !folders.contains(where: { $0.path == d.path }) { folders.append(d) } // window since closed
+        for f in folders {
+            let i = item(f.lastPathComponent, #selector(pickFolder(_:)))
+            i.representedObject = f.path
+            i.state = f.path == picked ? .on : .off
+            if #available(macOS 14.4, *) { i.subtitle = (f.path as NSString).abbreviatingWithTildeInPath }
+            sub.addItem(i)
+        }
+        projectItem.submenu = sub
         refreshAccount() // async: menu shows the last known account until this returns
         for item in modelItems { item.state = item.representedObject as? String == model ? .on : .off }
     }
 
     @objc func pickModel(_ item: NSMenuItem) {
         UserDefaults.standard.set(item.representedObject as? String, forKey: "model")
+    }
+
+    /// nil (Automatic) follows the focused VS Code window again.
+    @objc func pickFolder(_ item: NSMenuItem) {
+        UserDefaults.standard.set(item.representedObject as? String, forKey: "project")
     }
 
     func refreshAccount(onLaunch: Bool = false) {
@@ -600,7 +714,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     // MARK: Delete everything
 
-    /// From the menu or by holding Fn 10 s. Two confirmations; Return and Esc both cancel.
+    /// From the menu or by holding Fn+Option 5 s. Two confirmations; Return and Esc both cancel.
     @objc func confirmWipe() {
         func ask(_ title: String, _ text: String, _ ok: String) -> Bool {
             NSApp.activate(ignoringOtherApps: true)
@@ -614,7 +728,8 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         }
         guard ask("Delete Claude Code and all its data?",
                   "This logs out, deletes every Claude Code chat session, setting, plugin and memory " +
-                  "(~/.claude and ~/.claude.json), and uninstalls Claude Code. Quit any open Claude Code sessions first.",
+                  "(~/.claude and ~/.claude.json), uninstalls Claude Code, then quits and deletes ClaudeClip itself. " +
+                  "Quit any open Claude Code sessions first.",
                   "Continue"),
               ask("Are you sure?", "Everything Claude Code stored on this Mac will be gone. This can't be undone.",
                   "Delete Everything") else { return }
@@ -626,10 +741,22 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         info.title = "Deleting Claude Code…"
         launch(shell(wipeScript)) { code, out in
             self.refreshAccount()
-            guard code == 0 else { return self.fail("Delete failed: " + lastLine(out)) }
-            NSSound(named: "Glass")?.play()
-            self.flash("trash", "Claude Code and all its data deleted")
+            guard code == 0 else { return self.fail("Delete failed: " + lastLine(out)) } // ClaudeClip stays, to retry
+            self.removeSelf()
         }
+    }
+
+    /// Last step of delete-everything: ClaudeClip's settings, permissions and app bundle, then quit.
+    func removeSelf() {
+        let id = "local.claudeclip", app = Bundle.main.bundleURL
+        UserDefaults.standard.removePersistentDomain(forName: id)
+        _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/tccutil"), arguments: ["reset", "All", id]) // Accessibility, Files
+        // Only a real ClaudeClip.app: run as a bare binary, the "bundle" is its folder, which must never be deleted.
+        if Bundle.main.bundleIdentifier == id, app.pathExtension == "app" {
+            try? FileManager.default.removeItem(at: app) // macOS keeps the running copy alive until it quits
+        }
+        NSSound(named: "Glass")?.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) } // let the sound play
     }
 
     // MARK: Icon
@@ -661,6 +788,8 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(pickProject(windowTitle: "● App.tsx — my-app", recent: [api, app]) == app)
     precondition(pickProject(windowTitle: "App.tsx — my-app-api", recent: [api, app]) == api) // no exact match → newest
     precondition(pickProject(windowTitle: nil, recent: []) == nil)
+    precondition(openProjects(["a.ts — my-app", "Welcome", "b.ts — api", "c.ts — my-app"], [api, app]) == [app, api])
+    precondition(openProjects([], [api, app]).isEmpty)
     precondition(ghostPreview(nil) == "No text on clipboard" && ghostPreview("  \n") == "No text on clipboard")
     precondition(ghostPreview("a\nb") == "a\nb")
     precondition(ghostPreview("1\n2\n3\n4", maxLines: 2) == "1\n2\n… 2 more lines")
@@ -673,6 +802,21 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(cleanToken("hello") == nil && cleanToken("") == nil)
     precondition(lastLine("\u{1B}[32mOpening browser\u{1B}[0m\r\nLogin failed: bad code\r\n\r\n") == "Login failed: bad code")
     precondition(lastLine("") == "")
+    precondition(isWipeCombo([.function, .option]) && isWipeCombo([.function, .option, .capsLock]))
+    precondition(!isWipeCombo([.function]) && !isWipeCombo([.option]) && !isWipeCombo([.function, .option, .command]))
+    var c = ComboTap()
+    precondition(!c.flags([.function], at: 0) && !c.flags([.function, .control], at: 5))
+    precondition(c.flags([.function], at: 5.1))                                             // Fn held, Ctrl tapped
+    precondition(!c.flags([.function, .control], at: 5.5) && c.flags([.function], at: 5.6)) // again, Fn still held
+    precondition(!c.flags([], at: 6))                                                       // Fn release: nothing
+    _ = c.flags([.function, .control], at: 7)
+    precondition(!c.flags([.control], at: 7.1) && c.flags([], at: 7.2))                    // both tapped, Fn up first
+    _ = c.flags([.function, .control], at: 1)
+    precondition(!c.flags([], at: 1.6))                                                    // held too long
+    _ = c.flags([.function, .control], at: 2); c.otherKey()
+    precondition(!c.flags([], at: 2.1))                                                    // Fn+Ctrl+key
+    _ = c.flags([.function, .control], at: 3); _ = c.flags([.function, .control, .shift], at: 3.1)
+    precondition(!c.flags([], at: 3.2))                                                    // Shift joined
     var t = TapDetector()
     precondition(!t.fn(down: true, at: 0) && t.fn(down: false, at: 0.1))   // quick tap
     precondition(!t.fn(down: true, at: 1) && !t.fn(down: false, at: 1.6))  // held too long
