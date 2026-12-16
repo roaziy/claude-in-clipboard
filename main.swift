@@ -20,8 +20,9 @@ let editPrompt = """
 You run headless behind a hotkey. The user is coding in this project. Make the requested change directly in the \
 project's files with Edit/Write, matching the existing style, imports and conventions (Read/Grep/Glob as needed). \
 Don't ask questions: if the request is unclear, make the most reasonable assumption. The only commands you can run \
-are rm (inside the project), git clone, and package installs (npm/pnpm/yarn/bun install or add, pip install): one \
-plain command per call, no chaining, pipes, redirects, variables, globs or ~. Anything else is blocked. When done, \
+are rm (inside the project), git clone, and package installs: npm/pnpm/yarn/bun install or add with \
+--ignore-scripts and registry package names, or pip install --only-binary=:all: with PyPI names. One plain command \
+per call, no chaining, pipes, redirects, variables, globs or ~. Anything else is blocked. When done, \
 reply with one short line saying what you changed.
 """
 
@@ -157,7 +158,8 @@ func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", w
 // MARK: - Commands for edit prompts (decided here, not by Claude)
 
 let allowedCommands = "ClaudeClip edit prompts may only run rm (inside the project), git clone (https/ssh, into the " +
-    "project) and package installs (npm/pnpm/yarn/bun install or add, pip install), as one plain command: no ; & | < > $ ` " +
+    "project) and package installs (npm/pnpm/yarn/bun install or add with --ignore-scripts and registry names; pip " +
+    "install --only-binary=:all: with PyPI names), as one plain command: no ; & | < > $ ` " +
     "* ? ~ or other shell syntax."
 
 /// Splits a command like the shell would for plain words and '…' / "…" quoting. nil = anything else (operators,
@@ -226,20 +228,36 @@ func vetCommand(_ cmd: String, cwd: String) -> Result<[String], VetError> {
         guard (1...2).contains(pos.count), ["https://", "ssh://", "git@"].contains(where: pos[0].hasPrefix) else { return no }
         let repo = pos[0].split(separator: "/").last.map(String.init) ?? ""
         let dir = pos.count == 2 ? pos[1] : (repo.hasSuffix(".git") ? String(repo.dropLast(4)) : repo)
-        return dir.isEmpty ? no : paths([dir]) // a folder git creates: Undo deletes it
+        guard !dir.isEmpty, case .success(let ps) = vetWrite(dir, cwd: cwd) else { return no }
+        return .success(ps) // a folder git creates: Undo deletes it
     case "npm", "pnpm", "yarn", "bun":
-        let sub = a.first ?? (name == "yarn" ? "install" : "")
-        guard ["install", "i", "add", "ci"].contains(sub),
-              !a.contains(where: { ["-g", "--global", "--prefix", "--location", "--dir", "-C", "--cwd"].contains($0) || $0.hasPrefix("--prefix=") || $0.hasPrefix("--location=") })
-        else { return no } // installs stay in the project, never global
+        // Install scripts must be off (--ignore-scripts) and packages must be registry names: a path, URL, git spec or
+        // tarball could bring its own code, and with scripts on any package runs code. Never global.
+        let flags = ["--ignore-scripts", "-D", "--save-dev", "-E", "--save-exact", "-O", "--save-optional", "-P",
+                     "--save-prod", "--legacy-peer-deps", "--frozen-lockfile", "--prefer-offline", "--no-audit", "--no-fund"]
+        let rest = a.filter { !$0.hasPrefix("-") }, subs = ["install", "i", "add", "ci"]
+        let specs = subs.contains(rest.first ?? "") ? Array(rest.dropFirst()) : rest
+        guard name == "yarn" && rest.isEmpty || subs.contains(rest.first ?? ""), a.contains("--ignore-scripts"),
+              a.allSatisfy({ !$0.hasPrefix("-") || flags.contains($0) }), specs.allSatisfy(isRegistryPackage)
+        else { return no }
+        if let dep = riskyDependency(cwd) {
+            return .failure(VetError("package.json lists a dependency from outside the registry (\(dep)), so edit prompts " +
+                                     "don't install here. Run the install yourself."))
+        }
         let lock = ["npm": ["package-lock.json"], "pnpm": ["pnpm-lock.yaml"], "yarn": ["yarn.lock"], "bun": ["bun.lock", "bun.lockb"]][name]!
         let modules = URL(fileURLWithPath: cwd).appendingPathComponent("node_modules").path
         // ponytail: an existing node_modules isn't copied (too big), so Undo reverts package.json and the lockfile only
         return paths(["package.json"] + lock + (FileManager.default.fileExists(atPath: modules) ? [] : ["node_modules"]))
-    case "pip", "pip3":
-        return a.first == "install" ? .success([]) : no // installs into the Python environment: Undo can't reverse it
-    case "python", "python3":
-        return Array(a.prefix(3)) == ["-m", "pip", "install"] ? .success([]) : no
+    case "pip", "pip3", "python", "python3":
+        // Wheels only (--only-binary=:all:: no setup.py runs) and PyPI names only (no paths, URLs, -r/-e, other indexes).
+        // Installs into the Python environment, so Undo can't reverse it.
+        let pip = name.hasPrefix("pip") ? a : (Array(a.prefix(2)) == ["-m", "pip"] ? Array(a.dropFirst(2)) : [])
+        let args = Array(pip.dropFirst()), specs = args.filter { !$0.hasPrefix("-") }
+        guard pip.first == "install", args.contains("--only-binary=:all:"), !specs.isEmpty,
+              args.allSatisfy({ !$0.hasPrefix("-") || ["--only-binary=:all:", "-q", "--quiet", "-U", "--upgrade"].contains($0) }),
+              specs.allSatisfy({ $0.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*(==[A-Za-z0-9.+!-]+)?$"#, options: .regularExpression) != nil })
+        else { return no }
+        return .success([])
     default:
         return no
     }
@@ -247,16 +265,45 @@ func vetCommand(_ cmd: String, cwd: String) -> Result<[String], VetError> {
 
 struct VetError: Error { let message: String; init(_ m: String) { message = m } }
 
-/// Edit prompts get Bash only while the --backup hook can vet it: with hooks turned off in user or managed settings,
-/// the allowed command prefixes would run unchecked, so Bash stays off then.
-func hooksOff() -> Bool {
-    let files = [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json"),
-                 URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json")]
-    return files.contains { f in
-        let d = (try? Data(contentsOf: f)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
-        return d?["disableAllHooks"] as? Bool == true || d?["allowManagedHooksOnly"] as? Bool == true
-    }
+/// An npm-registry package name, optionally @version: not a path, URL, git spec, alias or tarball.
+func isRegistryPackage(_ s: String) -> Bool {
+    s.range(of: #"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._^~-]+)?$"#, options: .regularExpression) != nil
+        && !s.hasSuffix(".tgz") && !s.hasSuffix(".tar.gz") && !s.hasSuffix(".tar")
 }
+
+/// Folders and files where a change can make code run later: git hooks, editor tasks, Claude settings, package-manager
+/// config (registry, yarnPath, plugins, pnpmfile), lockfiles, direnv. Edit prompts can't change them.
+let protectedFolders: Set<String> = [".git", ".vscode", ".idea", ".claude", ".husky", ".yarn"]
+let protectedFiles: Set<String> = [".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmfile.mjs", "pnpm-workspace.yaml",
+    "bunfig.toml", "pip.conf", ".envrc", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+    "bun.lock", "bun.lockb"]
+
+/// A package.json dependency not from the registry (git, file, link, URL, user/repo): an install would fetch and could
+/// build its code even with scripts off, so edit prompts don't install while one is listed. nil = registry only.
+func riskyDependency(_ cwd: String) -> String? {
+    let f = URL(fileURLWithPath: cwd).appendingPathComponent("package.json")
+    guard let d = (try? Data(contentsOf: f)).flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any]
+    else { return nil }
+    for key in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+        for (name, v) in d[key] as? [String: Any] ?? [:] {
+            guard let spec = v as? String else { return name }
+            if spec.hasPrefix("npm:") || spec.hasPrefix("workspace:") { continue }
+            if spec.contains(":") || spec.contains("/") { return "\(name): \(spec)" }
+        }
+    }
+    return nil
+}
+
+/// Vets an Edit/Write target: inside the project, and not in a protected folder. Allowed: the real path to back up.
+func vetWrite(_ p: String, cwd: String) -> Result<[String], VetError> {
+    guard let real = inside(p, cwd) else { return .failure(VetError("\(p) is outside the project")) }
+    let rel = real.dropFirst(canonical(cwd).count + 1).split(separator: "/").map(String.init)
+    if let f = rel.first(where: protectedFolders.contains) ?? rel.last.flatMap({ protectedFiles.contains($0) ? $0 : nil }) {
+        return .failure(VetError("edit prompts can't change \(f) (a change there can make code run)"))
+    }
+    return .success([real])
+}
+
 
 // MARK: - Shell
 
@@ -725,7 +772,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     /// Puts the files of the last Fn+Shift edit back as they were before it; files it created are deleted.
     @objc func undoEdit() {
-        guard undoCount() > 0 else { return fail("Nothing to undo") }
+        guard undoCount() > 0 else { return flash("arrow.uturn.backward", "Nothing to undo") } // a note, not an error
         task?.terminate() // an edit still running would keep writing after the undo
         task = nil
         do {
@@ -745,9 +792,10 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         // Clipboard prompts get read-only tools. Edit prompts add Edit/Write, auto-accepted (nobody is there to
         // approve) and confined to the project folder; never Bash, so Claude can't run commands either way.
         // User settings only: a cloned repo's .claude/settings.json hooks would otherwise run shell commands.
-        let bash = edit && !hooksOff() // edit prompts: rm, git clone, package installs, vetted by the --backup hook
+        // Edit prompts may run rm, git clone and package installs, but only those the --backup hook vets and
+        // explicitly allows. Fails closed: if the hook doesn't run, there's nobody to approve, so commands are denied.
         var args = ["-p", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "user", "--model", model,
-                    "--tools", edit ? "Read,Grep,Glob,Edit,Write" + (bash ? ",Bash" : "") : "Read,Grep,Glob",
+                    "--tools", edit ? "Read,Grep,Glob,Edit,Write,Bash" : "Read,Grep,Glob",
                     "--append-system-prompt", edit ? editPrompt : systemPrompt]
         if edit {
             // Undo without git: a hook runs this binary before every Edit/Write to back the file up first.
@@ -757,12 +805,6 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
                                                                       "hooks": [["type": "command", "command": hook]]]]]]
             let json = String(decoding: (try? JSONSerialization.data(withJSONObject: settings)) ?? Data(), as: UTF8.self)
             args += ["--permission-mode", "acceptEdits", "--settings", json]
-            // Lets those commands run with nobody to approve; the hook still checks each one in full.
-            if bash {
-                args += ["--allowedTools"] + ["rm", "git clone", "npm install", "npm i", "npm add", "npm ci", "pnpm install",
-                    "pnpm i", "pnpm add", "yarn", "bun install", "bun i", "bun add", "pip install", "pip3 install",
-                    "python -m pip install", "python3 -m pip install"].map { "Bash(\($0):*)" }
-            }
         }
         let p = shell("exec claude \"$@\"", args, token: TokenStore.get())
         p.currentDirectoryURL = dir
@@ -1128,9 +1170,32 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(ok("git clone https://h/a/b new/deep/dir") == [real + "/new/deep/dir"])  // folders not made yet
     try! FileManager.default.createSymbolicLink(atPath: proj + "/out", withDestinationPath: "/etc")
     precondition(ok("rm out/hosts") == nil)                                                // symlink leading out
-    precondition(ok("npm install lodash")?.contains(real + "/package.json") == true && ok("npm i -g x") == nil)
-    precondition(ok("yarn") != nil && ok("yarn run x") == nil && ok("pip install requests") == [] && ok("curl x") == nil)
-    precondition(ok("python3 -m pip install x") == [] && ok("python3 x.py") == nil && ok("sudo rm a") == nil)
+    precondition(ok("npm install --ignore-scripts lodash @types/node@20")?.contains(real + "/package.json") == true)
+    precondition(ok("npm install lodash") == nil && ok("npm i --ignore-scripts -g x") == nil)          // scripts on, global
+    for spec in ["./evil", "../x", "github:a/b", "a/b", "git+https://h/x", "x.tgz", "alias@npm:x", "https://h/x.tgz"] {
+        precondition(ok("npm i --ignore-scripts " + spec) == nil, spec)                               // not a registry name
+    }
+    precondition(ok("npm i --ignore-scripts --registry=https://evil x") == nil)
+    precondition(ok("yarn --ignore-scripts") != nil && ok("yarn run x") == nil && ok("curl x") == nil && ok("sudo rm a") == nil)
+    precondition(ok("pip install --only-binary=:all: requests==2.31.0") == [] && ok("pip install requests") == nil)
+    for bad in ["./pkg", "-r req.txt", "-e .", "--index-url=https://evil x", "--user x", "git+https://h/x", "https://h/x.whl"] {
+        precondition(ok("pip install --only-binary=:all: " + bad) == nil, bad)
+    }
+    precondition(ok("python3 -m pip install --only-binary=:all: x") == [] && ok("python3 x.py") == nil)
+    let wr = { (p: String) -> [String]? in try? vetWrite(p, cwd: proj).get() }
+    precondition(wr("src/a.ts") == [real + "/src/a.ts"] && wr("/etc/hosts") == nil && wr("../x") == nil)
+    precondition(wr(".git/hooks/pre-commit") == nil && wr(".vscode/tasks.json") == nil && wr("a/.claude/settings.json") == nil)
+    precondition(ok("git clone https://h/a/b .vscode") == nil && ok("git clone https://h/a/b .yarn") == nil)
+    for f in [".npmrc", "sub/.yarnrc.yml", ".yarn/plugins/x.cjs", ".pnpmfile.cjs", "package-lock.json", ".envrc", "bunfig.toml"] {
+        precondition(wr(f) == nil, f)
+    }
+    precondition(wr("package.json") != nil)
+    try! Data(#"{"dependencies":{"a":"^1.0.0","b":"npm:c@2","d":"workspace:*"}}"#.utf8).write(to: URL(fileURLWithPath: proj + "/package.json"))
+    precondition(ok("npm install --ignore-scripts") != nil)                                   // registry-only deps
+    for dep in ["github:x/y", "git+https://h/x.git", "file:../evil", "link:./x", "x/y", "https://h/x.tgz"] {
+        try! Data(#"{"devDependencies":{"e":"\#(dep)"}}"#.utf8).write(to: URL(fileURLWithPath: proj + "/package.json"))
+        precondition(ok("npm install --ignore-scripts") == nil, dep)
+    }
     try? FileManager.default.removeItem(at: tmp)
     var w = ComboTap(.command)
     _ = w.flags([.function], at: 0); _ = w.flags([.function, .command], at: 0.1)
@@ -1165,19 +1230,18 @@ if let i = CommandLine.arguments.firstIndex(of: "--backup"), i + 1 < CommandLine
     let json = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any]
     let input = json?["tool_input"] as? [String: Any], dir = URL(fileURLWithPath: CommandLine.arguments[i + 1])
     let cwd = json?["cwd"] as? String ?? FileManager.default.currentDirectoryPath
-    var targets: [String] = []
-    if json?["tool_name"] as? String == "Bash" {
-        switch vetCommand(input?["command"] as? String ?? "", cwd: cwd) {
-        case .success(let ps): targets = ps
-        case .failure(let e): block("Blocked by ClaudeClip: " + e.message)
-        }
-    } else if let raw = input?["file_path"] as? String {
-        targets = [(raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : URL(fileURLWithPath: raw, relativeTo: URL(fileURLWithPath: cwd)))
-            .standardizedFileURL.path]
+    let bash = json?["tool_name"] as? String == "Bash"
+    let vetted = bash ? vetCommand(input?["command"] as? String ?? "", cwd: cwd)
+                      : vetWrite(input?["file_path"] as? String ?? "", cwd: cwd)
+    guard case .success(let targets) = vetted else {
+        if case .failure(let e) = vetted { block("Blocked by ClaudeClip: " + e.message) }
+        exit(2)
     }
     for path in targets {
         do { try backup(path, into: dir) } catch { block("ClaudeClip couldn't back up \(path) for undo: \(error.localizedDescription)") }
     }
+    // Commands run only on this explicit allow (no --allowedTools grants): no hook, no commands.
+    if bash { print(#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Vetted by ClaudeClip"}}"#) }
     exit(0)
 }
 
