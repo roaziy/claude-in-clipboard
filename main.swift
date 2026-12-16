@@ -4,6 +4,7 @@
 import Cocoa
 import ApplicationServices
 import Security
+import CryptoKit
 import CoreWLAN
 
 let systemPrompt = """
@@ -14,12 +15,24 @@ no explanation, no markdown fences, no preamble. If the answer spans several fil
 the file path before each file's code. If the request is unclear, make the most reasonable assumption and still reply with code only.
 """
 
+// Fn+Shift prompts: Claude edits the project's files itself, like Claude Code in a terminal. Nothing goes to the clipboard.
+let editPrompt = """
+You run headless behind a hotkey. The user is coding in this project. Make the requested change directly in the \
+project's files with Edit/Write, matching the existing style, imports and conventions (Read/Grep/Glob as needed). \
+Don't ask questions: if the request is unclear, make the most reasonable assumption. The only commands you can run \
+are rm (inside the project), git clone, and package installs (npm/pnpm/yarn/bun install or add, pip install): one \
+plain command per call, no chaining, pipes, redirects, variables, globs or ~. Anything else is blocked. When done, \
+reply with one short line saying what you changed.
+"""
+
 // Fn released sooner = tap; held longer = clipboard ghost. Raise it if slow taps open the ghost instead of the prompt.
 let holdTime = 0.2
 // Fn+Option held this long (no other key) opens the delete-everything confirmations.
 let wipeHoldTime = 5.0
-// Fn+Control held this long shows/hides the Wi-Fi look-alike item (a quick tap hides/shows ✨).
+// Fn+Control held this long: Wi-Fi look-alike item on/off (a quick tap hides/shows ✨).
 let wifiItemHoldTime = 1.0
+// Fn+Shift held this long: undo the last edit (a quick tap opens the edit prompt). Longer, since it changes files.
+let undoHoldTime = 3.0
 
 // Official native installer: https://docs.claude.com/en/docs/claude-code/setup
 let installScript = "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"
@@ -99,6 +112,150 @@ func lastLine(_ s: String) -> String {
         .components(separatedBy: .newlines)
         .map { $0.trimmingCharacters(in: .whitespaces) }
         .last { !$0.isEmpty } ?? ""
+}
+
+// MARK: - Undo for edit prompts (no git needed)
+
+/// The last edit prompt's backups. Each edit prompt starts it fresh, so only the last edit can be undone.
+let undoDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("local.claudeclip/undo")
+
+/// Run by a PreToolUse hook before each Edit/Write of an edit prompt: keeps a copy of the file as it was before
+/// Claude's first change to it, or notes that it didn't exist yet (Claude is creating it).
+func backup(_ path: String, into dir: URL) throws {
+    let fm = FileManager.default
+    let key = dir.appendingPathComponent(SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined())
+    let marker = key.appendingPathExtension("path")
+    guard !fm.fileExists(atPath: marker.path) else { return } // later edits of the same file keep the first copy
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    if fm.fileExists(atPath: path) { try fm.copyItem(at: URL(fileURLWithPath: path), to: key.appendingPathExtension("orig")) }
+    try Data(path.utf8).write(to: marker) // written last: a marker without .orig means "Claude created this file"
+}
+
+/// Puts every backed-up file back, deletes the files Claude created, then drops the backups. Returns the file count.
+/// ponytail: folders Claude created stay (empty); your own later changes to those files are undone too.
+func restore(from dir: URL) throws -> Int {
+    let fm = FileManager.default
+    let markers = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).filter { $0.pathExtension == "path" }
+    for m in markers {
+        let target = URL(fileURLWithPath: String(decoding: try Data(contentsOf: m), as: UTF8.self))
+        let orig = m.deletingPathExtension().appendingPathExtension("orig")
+        if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+        if fm.fileExists(atPath: orig.path) { try fm.copyItem(at: orig, to: target) }
+    }
+    try fm.removeItem(at: dir) // only after every file is back: a failure keeps the backups to retry
+    return markers.count
+}
+
+/// Number of files the last edit changed or created (0 = nothing to undo).
+func undoCount() -> Int {
+    ((try? FileManager.default.contentsOfDirectory(atPath: undoDir.path)) ?? []).filter { $0.hasSuffix(".path") }.count
+}
+
+func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+// MARK: - Commands for edit prompts (decided here, not by Claude)
+
+let allowedCommands = "ClaudeClip edit prompts may only run rm (inside the project), git clone (https/ssh, into the " +
+    "project) and package installs (npm/pnpm/yarn/bun install or add, pip install), as one plain command: no ; & | < > $ ` " +
+    "* ? ~ or other shell syntax."
+
+/// Splits a command like the shell would for plain words and '…' / "…" quoting. nil = anything else (operators,
+/// variables, globs, escapes): the hook refuses rather than guess what the shell would do.
+func words(_ cmd: String) -> [String]? {
+    var out: [String] = [], cur = "", quote: Character?, inWord = false
+    for c in cmd {
+        if let q = quote {
+            if c == q { quote = nil } else if q == "\"", "$`\\".contains(c) { return nil } else { cur.append(c) }
+            continue
+        }
+        if c == "'" || c == "\"" { quote = c; inWord = true; continue }
+        if c == " " || c == "\t" { if inWord { out.append(cur); cur = ""; inWord = false }; continue }
+        if ";&|<>$`(){}*?[]~\\!#\n\r".contains(c) { return nil }
+        cur.append(c); inWord = true
+    }
+    if quote != nil { return nil }
+    if inWord { out.append(cur) }
+    return out
+}
+
+/// Symlinks resolved (realpath) in the deepest part of the path that exists; the rest, not created yet, appended.
+/// Not URL.resolvingSymlinksInPath: it only resolves paths that exist and drops /private, so new paths didn't compare.
+func canonical(_ path: String) -> String {
+    var head = URL(fileURLWithPath: path).standardizedFileURL, tail: [String] = []
+    while true {
+        if let r = realpath(head.path, nil) { defer { free(r) }; return ([String(cString: r)] + tail).joined(separator: "/") }
+        if head.path == "/" { return path }
+        tail.insert(head.lastPathComponent, at: 0)
+        head.deleteLastPathComponent()
+    }
+}
+
+/// The real path of `p` (relative to cwd) if it's strictly inside the project. A symlink leading out counts as outside.
+func inside(_ p: String, _ cwd: String) -> String? {
+    let root = canonical(cwd), real = canonical(p.hasPrefix("/") ? p : cwd + "/" + p)
+    return real.hasPrefix(root + "/") ? real : nil
+}
+
+/// Vets one Bash command from an edit prompt. Allowed: the paths to back up first, for Undo. Blocked: why.
+func vetCommand(_ cmd: String, cwd: String) -> Result<[String], VetError> {
+    guard let w = words(cmd), let name = w.first else { return .failure(VetError(allowedCommands)) }
+    let a = Array(w.dropFirst()), no = Result<[String], VetError>.failure(VetError(allowedCommands))
+    func paths(_ ps: [String]) -> Result<[String], VetError> {
+        var out: [String] = []
+        for p in ps { guard let real = inside(p, cwd) else { return .failure(VetError("\(p) is outside the project")) }; out.append(real) }
+        return .success(out)
+    }
+    switch name {
+    case "rm":
+        let flags = ["-r", "-R", "-f", "-rf", "-fr", "-Rf", "-fR", "-d", "-v"], targets = a.filter { !$0.hasPrefix("-") }
+        guard a.allSatisfy({ !$0.hasPrefix("-") || flags.contains($0) }), !targets.isEmpty else { return no }
+        return paths(targets)
+    case "git":
+        guard a.first == "clone" else { return no }
+        // Only harmless flags: -c/--config, --upload-pack or --template could make git run commands.
+        let plain = ["--single-branch", "--no-tags", "-q", "--quiet", "--recurse-submodules", "--shallow-submodules"]
+        let valued = ["--depth", "-b", "--branch"], inline = ["--depth=", "--branch=", "--filter="]
+        var pos: [String] = [], i = 1
+        while i < a.count {
+            let t = a[i]
+            if valued.contains(t) { i += 2; continue }
+            if t.hasPrefix("-") { guard plain.contains(t) || inline.contains(where: t.hasPrefix) else { return no }; i += 1; continue }
+            pos.append(t); i += 1
+        }
+        guard (1...2).contains(pos.count), ["https://", "ssh://", "git@"].contains(where: pos[0].hasPrefix) else { return no }
+        let repo = pos[0].split(separator: "/").last.map(String.init) ?? ""
+        let dir = pos.count == 2 ? pos[1] : (repo.hasSuffix(".git") ? String(repo.dropLast(4)) : repo)
+        return dir.isEmpty ? no : paths([dir]) // a folder git creates: Undo deletes it
+    case "npm", "pnpm", "yarn", "bun":
+        let sub = a.first ?? (name == "yarn" ? "install" : "")
+        guard ["install", "i", "add", "ci"].contains(sub),
+              !a.contains(where: { ["-g", "--global", "--prefix", "--location", "--dir", "-C", "--cwd"].contains($0) || $0.hasPrefix("--prefix=") || $0.hasPrefix("--location=") })
+        else { return no } // installs stay in the project, never global
+        let lock = ["npm": ["package-lock.json"], "pnpm": ["pnpm-lock.yaml"], "yarn": ["yarn.lock"], "bun": ["bun.lock", "bun.lockb"]][name]!
+        let modules = URL(fileURLWithPath: cwd).appendingPathComponent("node_modules").path
+        // ponytail: an existing node_modules isn't copied (too big), so Undo reverts package.json and the lockfile only
+        return paths(["package.json"] + lock + (FileManager.default.fileExists(atPath: modules) ? [] : ["node_modules"]))
+    case "pip", "pip3":
+        return a.first == "install" ? .success([]) : no // installs into the Python environment: Undo can't reverse it
+    case "python", "python3":
+        return Array(a.prefix(3)) == ["-m", "pip", "install"] ? .success([]) : no
+    default:
+        return no
+    }
+}
+
+struct VetError: Error { let message: String; init(_ m: String) { message = m } }
+
+/// Edit prompts get Bash only while the --backup hook can vet it: with hooks turned off in user or managed settings,
+/// the allowed command prefixes would run unchecked, so Bash stays off then.
+func hooksOff() -> Bool {
+    let files = [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json"),
+                 URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json")]
+    return files.contains { f in
+        let d = (try? Data(contentsOf: f)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        return d?["disableAllHooks"] as? Bool == true || d?["allowManagedHooksOnly"] as? Bool == true
+    }
 }
 
 // MARK: - Shell
@@ -256,6 +413,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
                            item("Log In with Token…", #selector(loginToken))]
     lazy var logoutItem = item("Log Out", #selector(logout))
     lazy var axItem = item("Turn On Accessibility…", #selector(askAccessibility))
+    lazy var undoItem = item("Undo Last Edit", #selector(undoEdit))
     var modelItems: [NSMenuItem] = []
     // Aliases: Claude Code resolves them to the newest Opus / Sonnet, so this never goes stale.
     var model: String { UserDefaults.standard.string(forKey: "model") ?? "opus" }
@@ -276,8 +434,10 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     var ghostWatch: Timer?
     var tap = TapDetector()
     var combo = ComboTap(.control)   // Fn+Control tap: hide/show ✨ (held: the Wi-Fi item)
-    var wifiHoldTimer: DispatchWorkItem?
+    var holdTimer: DispatchWorkItem? // Fn+Control held 1 s
     var wifiTap = ComboTap(.command) // Fn+Command: Wi-Fi on/off
+    var editTap = ComboTap(.shift)   // Fn+Shift: prompt that edits files instead of the clipboard
+    var editMode = false             // the open prompt is an edit prompt
     // Second status item that looks like macOS Wi-Fi, with a replica Wi-Fi menu (wifi.swift). Exists only while shown.
     var wifiItem: NSStatusItem?
     var wifiMenu: AnyObject? // WiFiMenu, made on first show
@@ -298,6 +458,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         for item in [info, accountItem] { item.isEnabled = false }
         menu.addItem(info)
         menu.addItem(axItem)
+        menu.addItem(undoItem)
         if #available(macOS 14.4, *) { axItem.subtitle = "Needed for the Fn key. Quit and reopen after" }
         menu.addItem(.separator())
         menu.addItem(projectItem)
@@ -415,19 +576,31 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         }
         if combo.flags(e.modifierFlags, at: e.timestamp) { status.isVisible.toggle() } // macOS remembers it across launches
         if wifiTap.flags(e.modifierFlags, at: e.timestamp) { toggleWiFi() }
-        // Fn+Control held 1 s: Wi-Fi item on/off. Too long for the tap above, so they never both fire.
-        if e.modifierFlags.intersection(comboKeys) == [.function, .control] {
+        if editTap.flags(e.modifierFlags, at: e.timestamp) { panel.isVisible ? hidePrompt() : showPrompt(edit: true) }
+        // Fn+Control held 1 s: Wi-Fi item on/off. Too long for the tap above, so a hold never also counts as a tap.
+        let held = e.modifierFlags.intersection(comboKeys)
+        if held == [.function, .control] {
             let d = DispatchWorkItem { [weak self] in
-                guard let self, NSEvent.modifierFlags.intersection(comboKeys) == [.function, .control] else { return }
+                guard let self, NSEvent.modifierFlags.intersection(comboKeys) == held else { return }
                 self.setWiFiItem(self.wifiItem == nil)
             }
-            wifiHoldTimer = d
+            holdTimer = d
             DispatchQueue.main.asyncAfter(deadline: .now() + wifiItemHoldTime, execute: d)
         }
-        // Fn+Option held 5 s with no other key: same two delete confirmations as the menu item.
-        guard isWipeCombo(e.modifierFlags) else { return }
-        var left = Int(wipeHoldTime)
+        // Counted holds, shown at the right end of the menu bar: Fn+Shift 3…1 (orange) undoes the last edit;
+        // Fn+Option 5…1 (red) deletes Claude Code, with no dialog: the hold is the confirmation.
+        if held == [.function, .shift] { countdown(Int(undoHoldTime), .systemOrange, held) { $0.undoEdit() } }
+        if isWipeCombo(e.modifierFlags) {
+            countdown(Int(wipeHoldTime), .systemRed, held) { if NSApp.modalWindow == nil { $0.wipe() } }
+        }
+    }
+
+    /// Shows n…1 at the right end of the menu bar, one per second, then runs `action` if `keys` are still held.
+    /// Any key or modifier change (otherKey) stops and hides it.
+    func countdown(_ n: Int, _ color: NSColor, _ keys: NSEvent.ModifierFlags, _ action: @escaping (App) -> Void) {
+        var left = n
         wipeLabel.stringValue = "\(left)"
+        wipeLabel.textColor = color
         let mouse = NSEvent.mouseLocation
         if let f = (NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)?.frame {
             wipeCount.setFrameOrigin(NSPoint(x: f.maxX - 14, y: f.maxY - (NSStatusBar.system.thickness + 14) / 2))
@@ -438,22 +611,23 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             left -= 1
             if left > 0 { self.wipeLabel.stringValue = "\(left)"; return }
             self.otherKey() // stops the count and hides it
-            if isWipeCombo(NSEvent.modifierFlags), NSApp.modalWindow == nil { self.wipe() } // the 5 s hold is the confirmation
+            if NSEvent.modifierFlags.intersection(comboKeys) == keys { action(self) }
         }
     }
 
     func keyDown() {
         combo.otherKey()
         wifiTap.otherKey()
+        editTap.otherKey()
         otherKey()
     }
 
     func otherKey() { // Fn+arrow etc. is a shortcut, not a tap or a hold
         tap.otherKey()
         hideGhost()
-        wifiHoldTimer?.cancel() // any key or modifier change restarts the Fn+Control hold
-        wifiHoldTimer = nil
-        wipeTimer?.invalidate() // any key or modifier change restarts the Fn+Option count
+        holdTimer?.cancel() // any key or modifier change restarts the Fn+Control hold
+        holdTimer = nil
+        wipeTimer?.invalidate() // any key or modifier change restarts the Fn+Shift / Fn+Option count
         wipeTimer = nil
         wipeCount.orderOut(nil)
     }
@@ -519,11 +693,12 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     // MARK: Prompt
 
-    func showPrompt() {
+    func showPrompt(edit: Bool = false) {
+        editMode = edit
         field.stringValue = ""
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
-        setIcon("keyboard")
+        setIcon(edit ? "pencil" : "keyboard")
     }
 
     func hidePrompt() {
@@ -537,7 +712,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         if sel == #selector(NSResponder.insertNewline(_:)) {
             let prompt = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             hidePrompt()
-            if !prompt.isEmpty { run(prompt) }
+            if !prompt.isEmpty { run(prompt, edit: editMode) }
             return true
         }
         if sel == #selector(NSResponder.cancelOperation(_:)) { hidePrompt(); return true }
@@ -548,18 +723,48 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     // MARK: Claude
 
-    func run(_ prompt: String) {
+    /// Puts the files of the last Fn+Shift edit back as they were before it; files it created are deleted.
+    @objc func undoEdit() {
+        guard undoCount() > 0 else { return fail("Nothing to undo") }
+        task?.terminate() // an edit still running would keep writing after the undo
+        task = nil
+        do {
+            let n = try restore(from: undoDir)
+            NSSound(named: "Glass")?.play()
+            flash("arrow.uturn.backward", "Undid the last edit (\(n) file\(n == 1 ? "" : "s"))")
+        } catch { fail("Undo: " + error.localizedDescription) }
+    }
+
+    /// edit: false = code to the clipboard (read-only tools); true = Claude edits the files (Fn+Shift).
+    func run(_ prompt: String, edit: Bool) {
         guard let dir = currentProject() else {
             return fail("No VS Code project found")
         }
         task?.terminate() // ponytail: a new prompt replaces a running one
         let inp = Pipe(), out = Pipe(), err = Pipe()
-        // Read-only tools: Claude can look at the code but can't edit files or run commands.
+        // Clipboard prompts get read-only tools. Edit prompts add Edit/Write, auto-accepted (nobody is there to
+        // approve) and confined to the project folder; never Bash, so Claude can't run commands either way.
         // User settings only: a cloned repo's .claude/settings.json hooks would otherwise run shell commands.
-        let p = shell("exec claude \"$@\"", ["-p", "--strict-mcp-config", "--no-session-persistence",
-                                             "--setting-sources", "user", "--model", model,
-                                             "--tools", "Read,Grep,Glob", "--append-system-prompt", systemPrompt],
-                      token: TokenStore.get())
+        let bash = edit && !hooksOff() // edit prompts: rm, git clone, package installs, vetted by the --backup hook
+        var args = ["-p", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "user", "--model", model,
+                    "--tools", edit ? "Read,Grep,Glob,Edit,Write" + (bash ? ",Bash" : "") : "Read,Grep,Glob",
+                    "--append-system-prompt", edit ? editPrompt : systemPrompt]
+        if edit {
+            // Undo without git: a hook runs this binary before every Edit/Write to back the file up first.
+            try? FileManager.default.removeItem(at: undoDir) // a new edit replaces the last one's undo
+            let hook = shellQuote(Bundle.main.executablePath ?? CommandLine.arguments[0]) + " --backup " + shellQuote(undoDir.path)
+            let settings: [String: Any] = ["hooks": ["PreToolUse": [["matcher": "Edit|Write|Bash",
+                                                                      "hooks": [["type": "command", "command": hook]]]]]]
+            let json = String(decoding: (try? JSONSerialization.data(withJSONObject: settings)) ?? Data(), as: UTF8.self)
+            args += ["--permission-mode", "acceptEdits", "--settings", json]
+            // Lets those commands run with nobody to approve; the hook still checks each one in full.
+            if bash {
+                args += ["--allowedTools"] + ["rm", "git clone", "npm install", "npm i", "npm add", "npm ci", "pnpm install",
+                    "pnpm i", "pnpm add", "yarn", "bun install", "bun i", "bun add", "pip install", "pip3 install",
+                    "python -m pip install", "python3 -m pip install"].map { "Bash(\($0):*)" }
+            }
+        }
+        let p = shell("exec claude \"$@\"", args, token: TokenStore.get())
         p.currentDirectoryURL = dir
         p.standardInput = inp; p.standardOutput = out; p.standardError = err
         do { try p.run() } catch { return fail(error.localizedDescription) }
@@ -568,19 +773,24 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         try? inp.fileHandleForWriting.close()
         revert?.cancel()
         setIcon("hourglass")
-        info.title = "Working in \(dir.lastPathComponent) with \(model.capitalized)…"
+        info.title = (edit ? "Editing" : "Working in") + " \(dir.lastPathComponent) with \(model.capitalized)…"
         DispatchQueue.global().async {
             // ponytail: stderr read after stdout; would stall only if claude wrote >64KB to stderr
             let o = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             let e = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
-            DispatchQueue.main.async { self.done(p, o, e) }
+            DispatchQueue.main.async { self.done(p, o, e, edit: edit) }
         }
     }
 
-    func done(_ p: Process, _ out: String, _ err: String) {
+    func done(_ p: Process, _ out: String, _ err: String, edit: Bool) {
         guard task === p else { return } // replaced by a newer prompt
         task = nil
+        if edit { // files are already changed on disk; VS Code shows them. The clipboard is left alone.
+            guard p.terminationStatus == 0 else { return fail(err.isEmpty ? out : err) }
+            NSSound(named: "Glass")?.play()
+            return flash("pencil", "Edited: " + String(lastLine(out).prefix(140)))
+        }
         let code = stripFences(out)
         guard p.terminationStatus == 0, !code.isEmpty else { return fail(err.isEmpty ? out : err) }
         NSPasteboard.general.clearContents()
@@ -601,6 +811,9 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     func menuWillOpen(_ m: NSMenu) {
         axItem.isHidden = AXIsProcessTrusted()
+        let n = undoCount()
+        undoItem.isHidden = n == 0
+        undoItem.title = "Undo Last Edit (\(n) file\(n == 1 ? "" : "s"))"
         let recent = recentVSCodeFolders(), dir = currentProject(recent)
         let picked = UserDefaults.standard.string(forKey: "project")
         projectItem.title = "VS Code: " + (dir?.lastPathComponent ?? "no project found") + (picked == nil ? "" : " (picked)")
@@ -778,6 +991,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     func removeSelf() {
         let id = "local.claudeclip", app = Bundle.main.bundleURL
         UserDefaults.standard.removePersistentDomain(forName: id)
+        try? FileManager.default.removeItem(at: undoDir.deletingLastPathComponent()) // undo backups of edited files
         _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/tccutil"), arguments: ["reset", "All", id]) // Accessibility, Files
         // Only a real ClaudeClip.app: run as a bare binary, the "bundle" is its folder, which must never be deleted.
         if Bundle.main.bundleIdentifier == id, app.pathExtension == "app" {
@@ -886,6 +1100,38 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(!c.flags([], at: 2.1))                                                    // Fn+Ctrl+key
     _ = c.flags([.function, .control], at: 3); _ = c.flags([.function, .control, .shift], at: 3.1)
     precondition(!c.flags([], at: 3.2))                                                    // Shift joined
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("claudeclip-selftest-\(getpid())")
+    let old = tmp.appendingPathComponent("a.txt"), made = tmp.appendingPathComponent("new.txt"), bk = tmp.appendingPathComponent("undo")
+    try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    try! Data("old".utf8).write(to: old)
+    try! backup(old.path, into: bk); try! Data("new".utf8).write(to: old)
+    try! backup(old.path, into: bk); try! Data("newer".utf8).write(to: old)   // 2nd edit keeps the 1st copy
+    try! backup(made.path, into: bk); try! Data("x".utf8).write(to: made)    // file Claude creates
+    precondition(try! restore(from: bk) == 2)
+    precondition(String(decoding: try! Data(contentsOf: old), as: UTF8.self) == "old")
+    precondition(!FileManager.default.fileExists(atPath: made.path) && !FileManager.default.fileExists(atPath: bk.path))
+    precondition(shellQuote("a'b") == "'a'\\''b'")
+    precondition(words("rm -f 'my file.txt' b") == ["rm", "-f", "my file.txt", "b"])
+    for bad in ["rm a; curl x", "rm $(x)", "rm a && b", "rm *.js", "rm ~/x", "rm \"$HOME\"", "rm a > b", "rm a | b", "rm `x`"] {
+        precondition(words(bad) == nil, bad)
+    }
+    let proj = tmp.appendingPathComponent("proj").path
+    try! FileManager.default.createDirectory(atPath: proj, withIntermediateDirectories: true)
+    let ok = { (c: String) -> [String]? in try? vetCommand(c, cwd: proj).get() }
+    let real = canonical(proj)
+    precondition(ok("rm -rf build old.txt") == [real + "/build", real + "/old.txt"])
+    precondition(ok("rm ../outside") == nil && ok("rm /etc/hosts") == nil && ok("rm .") == nil && ok("rm -i a") == nil)
+    precondition(ok("git clone https://github.com/a/b.git") == [real + "/b"])
+    precondition(ok("git clone --depth 1 git@github.com:a/b.git lib/b") == [real + "/lib/b"])
+    precondition(ok("git clone -c core.sshCommand=x https://h/a/b") == nil && ok("git clone file:///etc x") == nil)
+    precondition(ok("git clone https://h/a/b ../b") == nil && ok("git push") == nil)
+    precondition(ok("git clone https://h/a/b new/deep/dir") == [real + "/new/deep/dir"])  // folders not made yet
+    try! FileManager.default.createSymbolicLink(atPath: proj + "/out", withDestinationPath: "/etc")
+    precondition(ok("rm out/hosts") == nil)                                                // symlink leading out
+    precondition(ok("npm install lodash")?.contains(real + "/package.json") == true && ok("npm i -g x") == nil)
+    precondition(ok("yarn") != nil && ok("yarn run x") == nil && ok("pip install requests") == [] && ok("curl x") == nil)
+    precondition(ok("python3 -m pip install x") == [] && ok("python3 x.py") == nil && ok("sudo rm a") == nil)
+    try? FileManager.default.removeItem(at: tmp)
     var w = ComboTap(.command)
     _ = w.flags([.function], at: 0); _ = w.flags([.function, .command], at: 0.1)
     precondition(w.flags([.function], at: 0.2))                                             // Fn held, Cmd tapped
@@ -911,6 +1157,30 @@ if CommandLine.arguments.contains("--selftest") {
 // Token from stdin only: arguments are visible to every user via `ps`. Never printed or logged.
 // Exit 0 saved, 1 not a token (nothing saved), 2 Keychain save failed. A running ClaudeClip reads the
 // Keychain on every prompt and menu open, so it picks the token up without a restart.
+// Edit-prompt hook (PreToolUse, Edit|Write|Bash): `ClaudeClip --backup <dir>`, the hook's JSON on stdin.
+// Vets Bash commands and backs up what an edit or command will change. Exit 2 blocks the tool call, so Claude never
+// runs a command ClaudeClip didn't allow, or changes a file that couldn't be backed up for undo.
+if let i = CommandLine.arguments.firstIndex(of: "--backup"), i + 1 < CommandLine.arguments.count {
+    func block(_ msg: String) -> Never { FileHandle.standardError.write(Data((msg + "\n").utf8)); exit(2) }
+    let json = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any]
+    let input = json?["tool_input"] as? [String: Any], dir = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+    let cwd = json?["cwd"] as? String ?? FileManager.default.currentDirectoryPath
+    var targets: [String] = []
+    if json?["tool_name"] as? String == "Bash" {
+        switch vetCommand(input?["command"] as? String ?? "", cwd: cwd) {
+        case .success(let ps): targets = ps
+        case .failure(let e): block("Blocked by ClaudeClip: " + e.message)
+        }
+    } else if let raw = input?["file_path"] as? String {
+        targets = [(raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : URL(fileURLWithPath: raw, relativeTo: URL(fileURLWithPath: cwd)))
+            .standardizedFileURL.path]
+    }
+    for path in targets {
+        do { try backup(path, into: dir) } catch { block("ClaudeClip couldn't back up \(path) for undo: \(error.localizedDescription)") }
+    }
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--import-token") {
     func die(_ msg: String, _ code: Int32) -> Never {
         FileHandle.standardError.write(Data((msg + "\n").utf8))

@@ -45,6 +45,8 @@ open build/ClaudeClip.app
 | --- | --- |
 | Tap Fn | Opens the invisible prompt |
 | Type, then Enter | Sends it to Claude |
+| Hold Fn, tap Shift (or tap both) | Opens an **edit** prompt: Claude changes the project's files itself, like Claude Code in a terminal, and the clipboard is left alone. It can also delete files (`rm`), `git clone` into the project and install packages (`npm`/`pnpm`/`yarn`/`bun` install or add, `pip install`); every other command is blocked. The menu shows a one-line summary of what it changed. To take it back, hold Fn+Shift for 3 s or click **Undo Last Edit** in the menu: it puts the changed files back and deletes the files Claude created, no git needed. Only the last edit can be undone |
+| Hold Fn+Shift for 3 s | Undoes the last edit (same as **Undo Last Edit**). An orange 3…1 countdown shows at the right end of the menu bar; let go before it ends to cancel. With nothing to undo, ⚠️ shows "Nothing to undo" |
 | Esc, tap Fn again, or click elsewhere | Cancels |
 | Double-tap Fn | Clears the clipboard |
 | Hold Fn (over 0.2 s) | Shows a preview of the clipboard under your pointer (nothing is pasted). Scroll it with the trackpad or mouse wheel. Release to hide it. Passwords copied from a password manager show as "Hidden" |
@@ -59,6 +61,7 @@ The menu bar icon shows what's happening:
 | --- | --- |
 | ✨ | Ready |
 | ⌨️ | Prompt open, typing |
+| ✏️ | Edit prompt open (Fn+Shift); after an edit, ✏️ + sound means the files were changed |
 | ⌛ | Claude is working (usually 5–20 s) |
 | ✓ + sound | Code is on the clipboard |
 | ⚠️ + sound | Failed. Click the icon to read the error |
@@ -93,12 +96,14 @@ All from the menu bar menu:
 ## Privacy and safety
 
 - Runs `claude -p` locally with your own Claude Code login. No other servers (Install Claude Code downloads from claude.ai, the official source).
-- Claude only gets read-only tools (`Read`, `Grep`, `Glob`). It can't edit files or run commands.
+- Clipboard prompts (Fn) give Claude read-only tools (`Read`, `Grep`, `Glob`), no commands.
+- Edit prompts (Fn+Shift) add `Edit` and `Write`, approved automatically and limited to the project folder, plus three kinds of commands, which ClaudeClip itself checks before each one runs (a hook, not Claude's judgement): `rm` of paths inside the project, `git clone` from https/ssh into the project (no flags that could run commands), and package installs that stay in the project (no `-g`/`--prefix`). Shell syntax (`;`, `&&`, `|`, `>`, `$`, backticks, globs, `~`) is refused. If hooks are turned off in your Claude Code settings, edit prompts get no commands at all.
 - The project's `.claude/settings.json` (including hooks) is ignored (`--setting-sources user`), so a cloned repo can't run commands on your Mac.
 - Chats aren't saved (`--no-session-persistence`), so nothing appears in `claude --resume`.
 - MCP servers are skipped (`--strict-mcp-config`), which roughly halves startup time.
 - Your prompt is passed on stdin, never through a shell string.
 - A pasted token (**Log In with Token…** or `--import-token`) is kept only in your Keychain and never printed or logged.
+- Undo keeps copies of the files from the last edit prompt in `~/Library/Caches/local.claudeclip/undo`. The next edit or Cut Fingerprint Protocol deletes them.
 - The Wi-Fi look-alike scans nearby networks on your Mac; nothing is sent anywhere. Location access is only for network names, which macOS hides from apps without it.
 
 ## Limitations
@@ -107,6 +112,8 @@ All from the menu bar menu:
 - Two open projects with the same folder name: it picks the newer one.
 - Every prompt is a fresh chat, so no follow-ups.
 - Building from source signs ad hoc, so macOS forgets the permissions after every rebuild. To keep them, put your own certificate's SHA-1 (from `security find-identity -v -p codesigning`) in a `.sign-identity` file next to `build.sh`. It's gitignored.
+- Undo brings back deleted files and removes cloned folders, but can't reverse a package install: it restores `package.json` and the lockfile, and deletes `node_modules` only if the install created it. `pip install` goes into your Python environment and stays.
+- Undo Last Edit restores whole files: changes you made yourself to those files after the edit are undone too. Folders Claude created stay, empty. It needs the edit prompt's backup hook, so `disableAllHooks` in your user settings turns undo off.
 - You can't see what you type. To show the prompt box, set `panel.alphaValue = 1` in `main.swift` and rebuild.
 - Wi-Fi look-alike: its switch only changes the look (Fn+Command switches the real Wi-Fi). The Personal Hotspot's bars, "4G" and battery are fixed values: macOS gives apps no iPhone data. New secured networks open Wi-Fi Settings instead of asking for a password. No Control Center tile (that needs an Xcode-signed extension).
 
