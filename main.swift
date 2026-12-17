@@ -153,6 +153,16 @@ func undoCount() -> Int {
     ((try? FileManager.default.contentsOfDirectory(atPath: undoDir.path)) ?? []).filter { $0.hasSuffix(".path") }.count
 }
 
+/// Hooks turned off, or limited to managed ones, in user or managed Claude Code settings: the --backup hook may not run.
+func hooksOff() -> Bool {
+    let files = [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json"),
+                 URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json")]
+    return files.contains { f in
+        let d = (try? Data(contentsOf: f)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        return d?["disableAllHooks"] as? Bool == true || d?["allowManagedHooksOnly"] as? Bool == true
+    }
+}
+
 func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
 // MARK: - Commands for edit prompts (decided here, not by Claude)
@@ -255,7 +265,9 @@ func vetCommand(_ cmd: String, cwd: String) -> Result<[String], VetError> {
         let args = Array(pip.dropFirst()), specs = args.filter { !$0.hasPrefix("-") }
         guard pip.first == "install", args.contains("--only-binary=:all:"), !specs.isEmpty,
               args.allSatisfy({ !$0.hasPrefix("-") || ["--only-binary=:all:", "-q", "--quiet", "-U", "--upgrade"].contains($0) }),
-              specs.allSatisfy({ $0.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*(==[A-Za-z0-9.+!-]+)?$"#, options: .regularExpression) != nil })
+              specs.allSatisfy({ $0.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*(==[A-Za-z0-9.+!-]+)?$"#, options: .regularExpression) != nil
+                  && !isArchive($0) // pip installs a name that ends like a wheel or archive from that local file
+                  && !FileManager.default.fileExists(atPath: cwd + "/" + ($0.components(separatedBy: "==").first ?? $0)) })
         else { return no }
         return .success([])
     default:
@@ -265,10 +277,15 @@ func vetCommand(_ cmd: String, cwd: String) -> Result<[String], VetError> {
 
 struct VetError: Error { let message: String; init(_ m: String) { message = m } }
 
-/// An npm-registry package name, optionally @version: not a path, URL, git spec, alias or tarball.
+/// Archive endings npm and pip treat as a local file to install, whatever comes before them. Case-insensitive like them.
+func isArchive(_ s: String) -> Bool {
+    [".tgz", ".tar", ".tar.gz", ".tar.bz2", ".zip", ".whl"].contains { s.lowercased().hasSuffix($0) }
+}
+
+/// An npm-registry package name, optionally @version or @dist-tag: not a path, URL, git spec, alias or tarball.
 func isRegistryPackage(_ s: String) -> Bool {
-    s.range(of: #"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._^~-]+)?$"#, options: .regularExpression) != nil
-        && !s.hasSuffix(".tgz") && !s.hasSuffix(".tar.gz") && !s.hasSuffix(".tar")
+    s.range(of: #"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@([~^]?[0-9][0-9A-Za-z.+-]*|[a-z][a-z0-9-]*))?$"#,
+            options: .regularExpression) != nil && !isArchive(s)
 }
 
 /// Folders and files where a change can make code run later: git hooks, editor tasks, Claude settings, package-manager
@@ -284,12 +301,20 @@ func riskyDependency(_ cwd: String) -> String? {
     let f = URL(fileURLWithPath: cwd).appendingPathComponent("package.json")
     guard let d = (try? Data(contentsOf: f)).flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any]
     else { return nil }
-    for key in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
-        for (name, v) in d[key] as? [String: Any] ?? [:] {
-            guard let spec = v as? String else { return name }
-            if spec.hasPrefix("npm:") || spec.hasPrefix("workspace:") { continue }
-            if spec.contains(":") || spec.contains("/") { return "\(name): \(spec)" }
-        }
+    // Overrides can be nested ({"a": {"b": "spec"}}), so walk every string in them.
+    func risky(_ v: Any, _ name: String) -> String? {
+        if let m = v as? [String: Any] { return m.lazy.compactMap { risky($0.value, $0.key) }.first }
+        guard let spec = v as? String else { return name }
+        if spec.hasPrefix("npm:") || spec.hasPrefix("workspace:") || spec.hasPrefix("$") { return nil } // "$x" = use x's version
+        return spec.contains(":") || spec.contains("/") || isArchive(spec) ? "\(name): \(spec)" : nil
+    }
+    let lists: [Any?] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides",
+                         "resolutions"].map { d[$0] } + [(d["pnpm"] as? [String: Any])?["overrides"]]
+    if let hit = lists.lazy.compactMap({ $0.flatMap { risky($0, "") } }).first { return hit }
+    // corepack downloads the package manager named here before running it: only plain name@version
+    if let pm = d["packageManager"], (pm as? String)?.range(of: #"^(npm|pnpm|yarn|bun)@[0-9][0-9A-Za-z.+-]*$"#,
+                                                         options: .regularExpression) == nil {
+        return "packageManager: \(pm)"
     }
     return nil
 }
@@ -793,9 +818,11 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         // approve) and confined to the project folder; never Bash, so Claude can't run commands either way.
         // User settings only: a cloned repo's .claude/settings.json hooks would otherwise run shell commands.
         // Edit prompts may run rm, git clone and package installs, but only those the --backup hook vets and
-        // explicitly allows. Fails closed: if the hook doesn't run, there's nobody to approve, so commands are denied.
+        // explicitly allows. If hooks may not run (turned off in settings), Bash isn't offered at all: allow rules in
+        // your own Claude settings would otherwise apply unchecked.
+        let bash = edit && !hooksOff()
         var args = ["-p", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "user", "--model", model,
-                    "--tools", edit ? "Read,Grep,Glob,Edit,Write,Bash" : "Read,Grep,Glob",
+                    "--tools", edit ? "Read,Grep,Glob,Edit,Write" + (bash ? ",Bash" : "") : "Read,Grep,Glob",
                     "--append-system-prompt", edit ? editPrompt : systemPrompt]
         if edit {
             // Undo without git: a hook runs this binary before every Edit/Write to back the file up first.
@@ -1182,6 +1209,11 @@ if CommandLine.arguments.contains("--selftest") {
         precondition(ok("pip install --only-binary=:all: " + bad) == nil, bad)
     }
     precondition(ok("python3 -m pip install --only-binary=:all: x") == [] && ok("python3 x.py") == nil)
+    precondition(ok("pip install --only-binary=:all: evil-1.0-py3-none-any.whl") == nil && ok("pip install --only-binary=:all: x.ZIP") == nil)
+    try! FileManager.default.createDirectory(atPath: proj + "/localpkg", withIntermediateDirectories: true)
+    precondition(ok("pip install --only-binary=:all: localpkg") == nil)                       // a folder in the project
+    for spec in ["x@1.0.TGZ", "x@1.0.tgz", "x@./y", "x@file:y", "X"] { precondition(ok("npm i --ignore-scripts " + spec) == nil, spec) }
+    for spec in ["x@1.2.3", "x@^1.2.0", "x@latest", "@s/x@next"] { precondition(ok("npm i --ignore-scripts " + spec) != nil, spec) }
     let wr = { (p: String) -> [String]? in try? vetWrite(p, cwd: proj).get() }
     precondition(wr("src/a.ts") == [real + "/src/a.ts"] && wr("/etc/hosts") == nil && wr("../x") == nil)
     precondition(wr(".git/hooks/pre-commit") == nil && wr(".vscode/tasks.json") == nil && wr("a/.claude/settings.json") == nil)
@@ -1192,10 +1224,18 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(wr("package.json") != nil)
     try! Data(#"{"dependencies":{"a":"^1.0.0","b":"npm:c@2","d":"workspace:*"}}"#.utf8).write(to: URL(fileURLWithPath: proj + "/package.json"))
     precondition(ok("npm install --ignore-scripts") != nil)                                   // registry-only deps
-    for dep in ["github:x/y", "git+https://h/x.git", "file:../evil", "link:./x", "x/y", "https://h/x.tgz"] {
+    for dep in ["github:x/y", "git+https://h/x.git", "file:../evil", "link:./x", "x/y", "https://h/x.tgz", "x.TGZ"] {
         try! Data(#"{"devDependencies":{"e":"\#(dep)"}}"#.utf8).write(to: URL(fileURLWithPath: proj + "/package.json"))
         precondition(ok("npm install --ignore-scripts") == nil, dep)
     }
+    for pj in [#"{"overrides":{"a":{"b":"github:x/y"}}}"#, #"{"resolutions":{"a":"file:../x"}}"#,
+               #"{"pnpm":{"overrides":{"a":"link:../x"}}}"#, #"{"packageManager":"yarn@https://evil/y.js"}"#] {
+        try! Data(pj.utf8).write(to: URL(fileURLWithPath: proj + "/package.json"))
+        precondition(ok("npm install --ignore-scripts") == nil, pj)
+    }
+    try! Data(#"{"overrides":{"a":"$a","b":"^2"},"packageManager":"pnpm@9.1.0+sha512.abc"}"#.utf8)
+        .write(to: URL(fileURLWithPath: proj + "/package.json"))
+    precondition(ok("npm install --ignore-scripts") != nil)
     try? FileManager.default.removeItem(at: tmp)
     var w = ComboTap(.command)
     _ = w.flags([.function], at: 0); _ = w.flags([.function, .command], at: 0.1)
