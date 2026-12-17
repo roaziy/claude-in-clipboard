@@ -171,6 +171,70 @@ func hooksOff() -> Bool {
     }
 }
 
+/// Saves a token. With expiresIn (seconds), also its expiry and the cleanup agent; without, removes both.
+func saveToken(_ token: String, expiresIn: Double?) -> Bool {
+    ExpiryAgent.set(nil) // first, so an old agent can't delete the new token mid-save
+    let until = expiresIn.map { Date().timeIntervalSince1970 + $0 }
+    guard TokenStore.set(token), TokenStore.setExpiry(until) else { return false }
+    ExpiryAgent.set(until)
+    return true
+}
+
+/// Logged out: token, expiry and cleanup agent gone.
+func clearToken() {
+    TokenStore.set(nil)
+    TokenStore.setExpiry(nil)
+    ExpiryAgent.set(nil)
+}
+
+/// Backup for the time limit if ClaudeClip is deleted or never opened again: a LaunchAgent that uses only system
+/// tools. Every 5 min (and at login) it checks the time; once past it deletes the token and expiry items, its own
+/// plist, and unloads itself. No sudo, nothing outside ~/Library/LaunchAgents.
+enum ExpiryAgent {
+    static let label = "com.roaziy.claudeclip.expire"
+    static var plist: String { NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist" }
+
+    static func set(_ until: Double?) {
+        let job = "gui/\(getuid())/\(label)"
+        if FileManager.default.fileExists(atPath: plist) {
+            launchctl("bootout", job)
+            try? FileManager.default.removeItem(atPath: plist)
+        }
+        guard let until else { return }
+        let script = """
+            [ "$(/bin/date +%s)" -ge \(Int(until)) ] || exit 0
+            /usr/bin/security delete-generic-password -s ClaudeClip -a claude-oauth-token >/dev/null 2>&1
+            /usr/bin/security delete-generic-password -s ClaudeClip -a claude-oauth-token-expires >/dev/null 2>&1
+            /bin/rm -f \(shellQuote(plist))
+            /bin/launchctl bootout \(job)
+            """
+        let def: [String: Any] = ["Label": label, "ProgramArguments": ["/bin/sh", "-c", script],
+                                   "RunAtLoad": true, "StartInterval": 300]
+        let url = URL(fileURLWithPath: plist)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let d = try? PropertyListSerialization.data(fromPropertyList: def, format: .xml, options: 0),
+              (try? d.write(to: url)) != nil else { return }
+        launchctl("bootstrap", "gui/\(getuid())", plist)
+    }
+
+    private static func launchctl(_ args: String...) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+}
+
+/// "Logged in until 14:05" (a date too when it's not today).
+func untilLabel(_ until: Double) -> String {
+    let d = Date(timeIntervalSince1970: until)
+    return "Logged in until " + DateFormatter.localizedString(from: d, dateStyle: Calendar.current.isDateInToday(d) ? .none : .medium,
+                                                               timeStyle: .short)
+}
+
 func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
 // MARK: - Commands for edit prompts (decided here, not by Claude)
@@ -370,7 +434,30 @@ enum TokenStore {
     static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                        kSecAttrService as String: "ClaudeClip",
                                        kSecAttrAccount as String: "claude-oauth-token"]
+    /// Optional login time limit, for borrowed Macs: Unix seconds, next to the token. Kept in the item's comment as
+    /// well as its data, because attributes can be read without a Keychain password prompt (any ClaudeClip build).
+    static let expiryQuery: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                             kSecAttrService as String: "ClaudeClip",
+                                             kSecAttrAccount as String: "claude-oauth-token-expires"]
+    static var expiry: Double? {
+        var r: CFTypeRef?
+        let q = expiryQuery.merging([kSecReturnAttributes as String: true]) { $1 }
+        guard SecItemCopyMatching(q as CFDictionary, &r) == errSecSuccess, let a = r as? [String: Any] else { return nil }
+        return (a[kSecAttrComment as String] as? String).flatMap(Double.init)
+    }
+    @discardableResult static func setExpiry(_ until: Double?) -> Bool {
+        SecItemDelete(expiryQuery as CFDictionary)
+        guard let until else { return true }
+        let v = String(Int(until))
+        return SecItemAdd(expiryQuery.merging([kSecValueData as String: Data(v.utf8), kSecAttrComment as String: v]) { $1 }
+                          as CFDictionary, nil) == errSecSuccess
+    }
+    static var expired: Bool { expiry.map { Date().timeIntervalSince1970 >= $0 } ?? false }
+    /// Whether a token is saved, without reading it (no Keychain prompt).
+    static var exists: Bool { SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess }
+
     static func get() -> String? {
+        guard !expired else { return nil } // past its time limit: never used, even before it's deleted
         var r: CFTypeRef?
         let q = query.merging([kSecReturnData as String: true]) { $1 }
         guard SecItemCopyMatching(q as CFDictionary, &r) == errSecSuccess, let d = r as? Data else { return nil }
@@ -497,6 +584,10 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     lazy var loginItems = [item("Log In with Browser…", #selector(loginBrowser)),
                            item("Log In with Token…", #selector(loginToken))]
     lazy var logoutItem = item("Log Out", #selector(logout))
+    let expiryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "") // "Logged in until …" / "Logged out (time limit)"
+    var shownUntil: Double?   // the time limit last seen, in case the cleanup agent deleted it first
+    var timeLimited = false   // logged out by the time limit
+    var expiryTimer: Timer?   // fires right at the time limit (the 60 s check is the fallback)
     lazy var axItem = item("Turn On Accessibility…", #selector(askAccessibility))
     lazy var undoItem = item("Undo Last Edit", #selector(undoEdit))
     var modelItems: [NSMenuItem] = []
@@ -542,7 +633,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let menu = NSMenu()
-        for item in [info, accountItem] { item.isEnabled = false }
+        for item in [info, accountItem, expiryItem] { item.isEnabled = false }
         menu.addItem(info)
         menu.addItem(axItem)
         menu.addItem(undoItem)
@@ -550,6 +641,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         menu.addItem(.separator())
         menu.addItem(projectItem)
         menu.addItem(accountItem)
+        menu.addItem(expiryItem)
         menu.addItem(.separator())
         let header = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
         header.isEnabled = false
@@ -583,6 +675,11 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         editItem.submenu = edit
         NSApp.mainMenu = NSMenu()
         NSApp.mainMenu!.addItem(editItem)
+        // Login time limit: checked now, every minute and on wake (a timer doesn't fire while the Mac sleeps).
+        checkExpiry()
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.checkExpiry() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
+                                                          queue: .main) { [weak self] _ in self?.checkExpiry() }
         refreshAccount() // no pop-ups: the menu shows Install / Log In when needed
 
         // ponytail: invisible by design (alpha 0). Set to 1 to debug the prompt box.
@@ -937,6 +1034,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             sub.addItem(i)
         }
         projectItem.submenu = sub
+        checkExpiry()
         refreshAccount() // async: menu shows the last known account until this returns
         for item in modelItems { item.state = item.representedObject as? String == model ? .on : .off }
     }
@@ -953,6 +1051,27 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     /// nil (Automatic) follows the focused VS Code window again.
     @objc func pickFolder(_ item: NSMenuItem) {
         UserDefaults.standard.set(item.representedObject as? String, forKey: "project")
+    }
+
+    /// Past the time limit: log out quietly. Otherwise show until when.
+    func checkExpiry() {
+        // The cleanup agent may have deleted both items first; a token saved since without a limit has none.
+        let until = TokenStore.expiry ?? (TokenStore.exists ? nil : shownUntil)
+        if let until, Date().timeIntervalSince1970 >= until {
+            clearToken()
+            timeLimited = true
+            shownUntil = nil
+            refreshAccount()
+        } else {
+            shownUntil = until
+        }
+        expiryTimer?.invalidate()
+        if let u = shownUntil {
+            expiryTimer = Timer(fire: Date(timeIntervalSince1970: u + 1), interval: 0, repeats: false) { [weak self] _ in self?.checkExpiry() }
+            RunLoop.main.add(expiryTimer!, forMode: .common)
+        }
+        expiryItem.title = shownUntil.map(untilLabel) ?? "Logged out (time limit)"
+        expiryItem.isHidden = shownUntil == nil && !timeLimited
     }
 
     func refreshAccount() {
@@ -1011,7 +1130,9 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             self.loginTask = nil
             if NSApp.modalWindow != nil { NSApp.abortModal() }
             guard code == 0 else { return self.fail("Login failed: " + lastLine(out)) }
-            TokenStore.set(nil) // the browser login replaces a pasted token
+            clearToken() // the browser login replaces a pasted token
+            self.timeLimited = false
+            self.checkExpiry()
             NSSound(named: "Glass")?.play()
             self.flash("checkmark.circle", "Logged in")
             self.refreshAccount()
@@ -1034,19 +1155,27 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     @objc func loginToken() {
         let field = NSSecureTextField()
         field.placeholderString = "sk-ant-…"
-        guard alert("Log in with a token",
-                    "On a Mac where Claude Code is logged in, run `claude setup-token` and paste the token it prints. " +
-                    "ClaudeClip keeps it in your Keychain and uses it for every prompt.",
-                    ["Save", "Cancel"], field: field) == .alertFirstButtonReturn else { return }
+        let r = alert("Log in with a token",
+                      "On a Mac where Claude Code is logged in, run `claude setup-token` and paste the token it prints. " +
+                      "ClaudeClip keeps it in your Keychain and uses it for every prompt.\n\nKeep logged in:",
+                      ["12 Hours", "Always", "Cancel"], field: field)
+        guard r != .alertThirdButtonReturn else { return }
         guard let t = cleanToken(field.stringValue) else { return fail("That isn't a Claude token (they start with sk-ant-)") }
-        guard TokenStore.set(t) else { return fail("Couldn't save the token to the Keychain") }
+        // 12 hours: for a borrowed Mac you might forget to log out of. Logs out by itself, even if ClaudeClip is deleted.
+        guard saveToken(t, expiresIn: r == .alertFirstButtonReturn ? 12 * 3600 : nil) else {
+            return fail("Couldn't save the token to the Keychain")
+        }
+        timeLimited = false
+        checkExpiry()
         NSSound(named: "Glass")?.play()
         flash("checkmark.circle", "Token saved")
         refreshAccount()
     }
 
     @objc func logout() {
-        TokenStore.set(nil)
+        clearToken()
+        timeLimited = false
+        checkExpiry()
         launch(shell("exec claude auth logout")) { code, out in
             code == 0 ? self.flash("checkmark.circle", "Logged out") : self.fail("Logout failed: " + lastLine(out))
             self.refreshAccount()
@@ -1079,7 +1208,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     func wipe() {
         task?.terminate()
         task = nil
-        TokenStore.set(nil)
+        clearToken()
         revert?.cancel()
         setIcon("hourglass")
         info.title = "Deleting Claude Code…"
@@ -1301,7 +1430,8 @@ if CommandLine.arguments.contains("--selftest") {
 // older macOS (14) aborts with "CGSConnectionByID ... is_initialized" otherwise.
 // Installer hand-off, no UI: `printf %s "$token" | ClaudeClip --import-token`.
 // Token from stdin only: arguments are visible to every user via `ps`. Never printed or logged.
-// Exit 0 saved, 1 not a token (nothing saved), 2 Keychain save failed. A running ClaudeClip reads the
+// Optional `--expires-in <seconds>` (max 30 days) logs out by itself after that long (see ExpiryAgent).
+// Exit 0 saved, 1 not a token or a bad --expires-in (nothing saved), 2 Keychain save failed. A running ClaudeClip reads the
 // Keychain on every prompt and menu open, so it picks the token up without a restart.
 // Edit-prompt hook (PreToolUse, Edit|Write|Bash): `ClaudeClip --backup <dir>`, the hook's JSON on stdin.
 // Vets Bash commands and backs up what an edit or command will change. Exit 2 blocks the tool call, so Claude never
@@ -1331,9 +1461,18 @@ if CommandLine.arguments.contains("--import-token") {
         FileHandle.standardError.write(Data((msg + "\n").utf8))
         exit(code)
     }
+    // --expires-in <seconds>: log out by itself after that long (max 30 days). Without it: no time limit, and an
+    // earlier one is removed.
+    var expiresIn: Double?
+    if let k = CommandLine.arguments.firstIndex(of: "--expires-in") {
+        guard k + 1 < CommandLine.arguments.count, let n = Int(CommandLine.arguments[k + 1]), (1...30 * 86400).contains(n) else {
+            die("--expires-in takes seconds, 1 to 2592000 (30 days)", 1)
+        }
+        expiresIn = Double(n)
+    }
     let input = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
     guard let token = cleanToken(input) else { die("Not a Claude Code token", 1) }
-    guard TokenStore.set(token) else { die("Couldn't save the token to the Keychain", 2) }
+    guard saveToken(token, expiresIn: expiresIn) else { die("Couldn't save the token to the Keychain", 2) }
     exit(0)
 }
 

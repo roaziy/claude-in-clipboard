@@ -90,9 +90,9 @@ All from the menu bar menu:
 | --- | --- |
 | Install Claude Code | Shown when `claude` isn't found. Runs the official installer (`curl -fsSL https://claude.ai/install.sh \| bash`) into `~/.local/bin` |
 | Log In with Browser… | Runs `claude auth login`. Sign in in the browser; if the page shows a code, paste it into the ClaudeClip box |
-| Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there |
-| `--import-token` (no menu item) | For installer scripts: `printf %s "$token" \| /Applications/ClaudeClip.app/Contents/MacOS/ClaudeClip --import-token` saves the token like **Log In with Token…**, with no UI. Reads it from stdin only, never from arguments (those show in `ps`). Exit 0 saved, 1 not a token, 2 Keychain save failed. A running ClaudeClip picks it up without a restart |
-| Log Out | Forgets the pasted token and runs `claude auth logout` |
+| Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there. Choose **12 Hours** to be logged out by itself after 12 hours (the menu shows "Logged in until 14:05", then "Logged out (time limit)"), or **Always** for no time limit |
+| `--import-token` (no menu item) | For installer scripts: `printf %s "$token" \| /Applications/ClaudeClip.app/Contents/MacOS/ClaudeClip --import-token` saves the token like **Log In with Token…**, with no UI. Reads it from stdin only, never from arguments (those show in `ps`). Add `--expires-in <seconds>` (up to 30 days) for a time limit; without it there's none, and an earlier one is removed. Exit 0 saved, 1 not a token or a bad `--expires-in`, 2 Keychain save failed. A running ClaudeClip picks it up without a restart |
+| Log Out | Forgets the pasted token (and its time limit) and runs `claude auth logout` |
 | Cut Fingerprint Protocol… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Option for 5 s does the same without asking. Can't be undone |
 
 ## Privacy and safety
@@ -105,6 +105,7 @@ All from the menu bar menu:
 - MCP servers are skipped (`--strict-mcp-config`), which roughly halves startup time.
 - Your prompt is passed on stdin, never through a shell string.
 - A pasted token (**Log In with Token…** or `--import-token`) is kept only in your Keychain and never printed or logged.
+- A token with a time limit is deleted when the time is up: by ClaudeClip (checked every minute and on wake), and as a backup by a small background job, `~/Library/LaunchAgents/com.roaziy.claudeclip.expire.plist`, which uses only macOS's own tools, so it works even if ClaudeClip is deleted or never opened again. It checks every 5 minutes, then removes itself. macOS may show a "Background Items Added" notice when it's set up. Only tokens with a time limit get one; browser logins have no time limit.
 - Undo keeps copies of the files from the last edit prompt in `~/Library/Caches/local.claudeclip/undo`. The next edit or Cut Fingerprint Protocol deletes them.
 - The Wi-Fi look-alike scans nearby networks on your Mac; nothing is sent anywhere. Location access is only for network names, which macOS hides from apps without it.
 
