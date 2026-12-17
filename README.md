@@ -46,6 +46,7 @@ open build/ClaudeClip.app
 | Tap Fn | Opens the invisible prompt |
 | Type, then Enter | Sends it to Claude |
 | Hold Fn, tap Shift (or tap both) | Opens an **edit** prompt: Claude changes the project's files itself, like Claude Code in a terminal, and the clipboard is left alone. It can also delete files (`rm`), `git clone` into the project and install packages (`npm`/`pnpm`/`yarn`/`bun` install or add with install scripts off, `pip install` of wheels only); every other command is blocked. The menu shows a one-line summary of what it changed. To take it back, hold Fn+Shift for 3 s or click **Undo Last Edit** in the menu: it puts the changed files back and deletes the files Claude created, no git needed. Only the last edit can be undone |
+| Hold Fn, tap Option (or tap both) | Opens an **ask** prompt for a quick question from anywhere (browser, Notes, …), whether VS Code is open or not. Claude answers in plain text with no project and no tools; the answer goes to the clipboard and its first line shows in the menu. Hold Fn to read all of it |
 | Hold Fn+Shift for 3 s | Undoes the last edit (same as **Undo Last Edit**). An orange 3…1 countdown shows at the right end of the menu bar; let go before it ends to cancel. With nothing to undo, the menu just says "Nothing to undo" (no sound) |
 | Esc, tap Fn again, or click elsewhere | Cancels |
 | Double-tap Fn | Clears the clipboard |
@@ -53,7 +54,7 @@ open build/ClaudeClip.app
 | Hold Fn, tap Control (or tap both) | Hides ✨; do it again to show it. It stays hidden after a restart until you tap again |
 | Hold Fn+Control for 1 s | Adds a second menu bar icon that looks like macOS's Wi-Fi (shown as off); hold again to remove it. ✨ stays as it is. Clicking it opens a replica of the system Wi-Fi menu: the switch only changes the look, network rows join real saved or open networks. The first click asks for Location, because macOS only gives network names to apps that have it. macOS 26 or later. Remembered across restarts |
 | Hold Fn, tap Command (or tap both) | Turns your Mac's real Wi-Fi off or on. A tiny dot flashes at the right end of the menu bar for half a second: green = on, red = off |
-| Hold Fn+Option for 5 s | **Logs out and deletes Claude Code and ClaudeClip at once, with no confirmation.** Sessions in `~/.claude` are kept. A tiny red 5…1 countdown shows at the right end of the menu bar; let go before it ends to cancel |
+| Hold Fn+Delete for 3 s | **Logs out and deletes Claude Code and ClaudeClip at once, with no confirmation.** Sessions in `~/.claude` are kept. A tiny red 3…1 countdown shows at the right end of the menu bar; let go before it ends to cancel. A quick Fn+Delete still forward-deletes as usual |
 
 The menu bar icon shows what's happening:
 
@@ -62,6 +63,7 @@ The menu bar icon shows what's happening:
 | ✨ | Ready |
 | ⌨️ | Prompt open, typing |
 | ✏️ | Edit prompt open (Fn+Shift); after an edit, ✏️ + sound means the files were changed |
+| 💬 | Ask prompt open (Fn+Option); after the answer, 💬 + sound means it's on the clipboard |
 | ⌛ | Claude is working (usually 5–20 s) |
 | ✓ + sound | Code is on the clipboard |
 | ⚠️ + sound | Failed. Click the icon to read the error |
@@ -91,7 +93,7 @@ All from the menu bar menu:
 | Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there |
 | `--import-token` (no menu item) | For installer scripts: `printf %s "$token" \| /Applications/ClaudeClip.app/Contents/MacOS/ClaudeClip --import-token` saves the token like **Log In with Token…**, with no UI. Reads it from stdin only, never from arguments (those show in `ps`). Exit 0 saved, 1 not a token, 2 Keychain save failed. A running ClaudeClip picks it up without a restart |
 | Log Out | Forgets the pasted token and runs `claude auth logout` |
-| Cut Fingerprint Protocol… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Option for 5 s does the same without asking. Can't be undone |
+| Cut Fingerprint Protocol… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Delete for 3 s does the same without asking. Can't be undone |
 
 ## Privacy and safety
 

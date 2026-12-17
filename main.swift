@@ -26,10 +26,16 @@ per call, no chaining, pipes, redirects, variables, globs or ~. Anything else is
 reply with one short line saying what you changed.
 """
 
+// Fn+Option prompts: a quick question from anywhere, no project and no tools.
+let askPrompt = """
+You run headless behind a hotkey: the user asked a quick question from anywhere on their Mac, not about a project. \
+Answer it directly and briefly in plain text (no markdown headings, no preamble). Your reply is copied to the clipboard.
+"""
+
 // Fn released sooner = tap; held longer = clipboard ghost. Raise it if slow taps open the ghost instead of the prompt.
 let holdTime = 0.2
-// Fn+Option held this long (no other key) opens the delete-everything confirmations.
-let wipeHoldTime = 5.0
+// Fn+Delete held this long (no other key) deletes everything, with no confirmation.
+let wipeHoldTime = 3.0
 // Fn+Control held this long: Wi-Fi look-alike item on/off (a quick tap hides/shows ✨).
 let wifiItemHoldTime = 1.0
 // Fn+Shift held this long: undo the last edit (a quick tap opens the edit prompt). Longer, since it changes files.
@@ -120,6 +126,8 @@ func lastLine(_ s: String) -> String {
 /// The last edit prompt's backups. Each edit prompt starts it fresh, so only the last edit can be undone.
 let undoDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("local.claudeclip/undo")
+/// Empty folder Ask prompts run in (they get no tools, so it stays empty).
+let askDir = undoDir.deletingLastPathComponent().appendingPathComponent("ask")
 
 /// Run by a PreToolUse hook before each Edit/Write of an edit prompt: keeps a copy of the file as it was before
 /// Claude's first change to it, or notes that it didn't exist yet (Claude is creating it).
@@ -406,10 +414,13 @@ struct ComboTap {
     mutating func otherKey() { armedAt = nil }
 }
 
-/// Exactly Fn+Option down (Caps Lock and the like ignored): the delete-everything shortcut.
-func isWipeCombo(_ f: NSEvent.ModifierFlags) -> Bool {
-    f.intersection(comboKeys) == [.function, .option]
+/// Delete (51) or forward delete (117: what Fn+Delete types) with the Fn key physically down and no other modifier:
+/// the delete-everything shortcut.
+func isWipeKey(_ code: Int64, fnDown: Bool, _ f: CGEventFlags) -> Bool {
+    fnDown && (code == 51 || code == 117) && f.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]).isEmpty
 }
+
+enum Mode { case code, edit, ask } // Fn: code to the clipboard; Fn+Shift: edit files; Fn+Option: quick question
 
 // MARK: - VS Code lookup
 
@@ -509,7 +520,10 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     var holdTimer: DispatchWorkItem? // Fn+Control held 1 s
     var wifiTap = ComboTap(.command) // Fn+Command: Wi-Fi on/off
     var editTap = ComboTap(.shift)   // Fn+Shift: prompt that edits files instead of the clipboard
-    var editMode = false             // the open prompt is an edit prompt
+    var askTap = ComboTap(.option)   // Fn+Option: quick question, no project
+    var mode = Mode.code             // what the open prompt does
+    var fnDown = false
+    var keyTap: CFMachPort?          // Fn+Delete hold; see makeKeyTap
     // Second status item that looks like macOS Wi-Fi, with a replica Wi-Fi menu (wifi.swift). Exists only while shown.
     var wifiItem: NSStatusItem?
     var wifiMenu: AnyObject? // WiFiMenu, made on first show
@@ -607,7 +621,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         ghost.contentView!.addSubview(ghostScroll)
 
-        // Fn+Option feedback: tiny red 5…1 countdown at the right end of the menu bar.
+        // Fn+Delete feedback: tiny red 3…1 countdown at the right end of the menu bar.
         wipeCount.isOpaque = false
         wipeCount.backgroundColor = .clear
         wipeCount.hasShadow = false
@@ -632,14 +646,46 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         axItem.isHidden = AXIsProcessTrusted()
         NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0) }
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0); return $0 }
-        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in self?.keyDown() }
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] in self?.keyDown(); return $0 }
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] in self?.keyDown($0) }
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] in self?.keyDown($0); return $0 }
+        makeKeyTap()
+    }
+
+    /// Fn+Delete hold needs an event tap: a plain monitor can't stop the held key from repeating, which would
+    /// forward-delete text in the focused app for 3 s. The first press still goes through, so a quick Fn+Delete
+    /// works as usual; only its repeats are swallowed. Needs Accessibility, so it's retried on each Fn press.
+    func makeKeyTap() {
+        guard keyTap == nil, AXIsProcessTrusted() else { return }
+        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue)
+        keyTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                   eventsOfInterest: mask, callback: { _, type, e, me in
+            let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
+            return app.keyTapEvent(type, e) ? nil : Unmanaged.passUnretained(e)
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let keyTap else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, keyTap, 0), .commonModes)
+    }
+
+    /// true = swallow the event.
+    func keyTapEvent(_ type: CGEventType, _ e: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
+            return false
+        }
+        guard isWipeKey(e.getIntegerValueField(.keyboardEventKeycode), fnDown: fnDown, e.flags) else { return false }
+        if type == .keyUp { otherKey(); return false } // let go: cancel
+        if e.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
+        keyDown(nil)
+        // Fn+Delete 3…1 (red) deletes Claude Code, with no dialog: the hold is the confirmation.
+        countdown(Int(wipeHoldTime), .systemRed, [.function]) { if NSApp.modalWindow == nil { $0.wipe() } }
+        return false
     }
 
     func flags(_ e: NSEvent) {
         if e.keyCode == 63 { // 63 = Fn / Globe
             let down = e.modifierFlags.contains(.function)
-            if down { scheduleGhost() } else { hideGhost() }
+            fnDown = down
+            if down { scheduleGhost(); makeKeyTap() } else { hideGhost(); stopCount() }
             if tap.fn(down: down, at: e.timestamp) { onTap(at: e.timestamp) }
             // Fn with Option/Control/…: a shortcut (delete, hide icon), not a tap or a hold
             if !e.modifierFlags.intersection(comboKeys).subtracting(.function).isEmpty { otherKey() }
@@ -648,7 +694,8 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         }
         if combo.flags(e.modifierFlags, at: e.timestamp) { status.isVisible.toggle() } // macOS remembers it across launches
         if wifiTap.flags(e.modifierFlags, at: e.timestamp) { toggleWiFi() }
-        if editTap.flags(e.modifierFlags, at: e.timestamp) { panel.isVisible ? hidePrompt() : showPrompt(edit: true) }
+        if editTap.flags(e.modifierFlags, at: e.timestamp) { panel.isVisible ? hidePrompt() : showPrompt(.edit) }
+        if askTap.flags(e.modifierFlags, at: e.timestamp) { panel.isVisible ? hidePrompt() : showPrompt(.ask) }
         // Fn+Control held 1 s: Wi-Fi item on/off. Too long for the tap above, so a hold never also counts as a tap.
         let held = e.modifierFlags.intersection(comboKeys)
         if held == [.function, .control] {
@@ -659,12 +706,9 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             holdTimer = d
             DispatchQueue.main.asyncAfter(deadline: .now() + wifiItemHoldTime, execute: d)
         }
-        // Counted holds, shown at the right end of the menu bar: Fn+Shift 3…1 (orange) undoes the last edit;
-        // Fn+Option 5…1 (red) deletes Claude Code, with no dialog: the hold is the confirmation.
+        // Counted hold, shown at the right end of the menu bar: Fn+Shift 3…1 (orange) undoes the last edit.
+        // (Fn+Delete's red count is in keyTapEvent.)
         if held == [.function, .shift] { countdown(Int(undoHoldTime), .systemOrange, held) { $0.undoEdit() } }
-        if isWipeCombo(e.modifierFlags) {
-            countdown(Int(wipeHoldTime), .systemRed, held) { if NSApp.modalWindow == nil { $0.wipe() } }
-        }
     }
 
     /// Shows n…1 at the right end of the menu bar, one per second, then runs `action` if `keys` are still held.
@@ -687,10 +731,14 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         }
     }
 
-    func keyDown() {
+    func keyDown(_ e: NSEvent?) {
+        if let e, isWipeKey(Int64(e.keyCode), fnDown: fnDown, CGEventFlags(rawValue: UInt64(e.modifierFlags.rawValue))) {
+            return // Fn+Delete: keyTapEvent handles it (a repeat here would restart its count)
+        }
         combo.otherKey()
         wifiTap.otherKey()
         editTap.otherKey()
+        askTap.otherKey()
         otherKey()
     }
 
@@ -699,7 +747,11 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         hideGhost()
         holdTimer?.cancel() // any key or modifier change restarts the Fn+Control hold
         holdTimer = nil
-        wipeTimer?.invalidate() // any key or modifier change restarts the Fn+Shift / Fn+Option count
+        stopCount() // any key or modifier change restarts the Fn+Shift / Fn+Delete count
+    }
+
+    func stopCount() {
+        wipeTimer?.invalidate()
         wipeTimer = nil
         wipeCount.orderOut(nil)
     }
@@ -765,12 +817,12 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     // MARK: Prompt
 
-    func showPrompt(edit: Bool = false) {
-        editMode = edit
+    func showPrompt(_ m: Mode = .code) {
+        mode = m
         field.stringValue = ""
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
-        setIcon(edit ? "pencil" : "keyboard")
+        setIcon([.code: "keyboard", .edit: "pencil", .ask: "questionmark.bubble"][m]!)
     }
 
     func hidePrompt() {
@@ -784,7 +836,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         if sel == #selector(NSResponder.insertNewline(_:)) {
             let prompt = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             hidePrompt()
-            if !prompt.isEmpty { run(prompt, edit: editMode) }
+            if !prompt.isEmpty { run(prompt, mode) }
             return true
         }
         if sel == #selector(NSResponder.cancelOperation(_:)) { hidePrompt(); return true }
@@ -807,9 +859,12 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         } catch { fail("Undo: " + error.localizedDescription) }
     }
 
-    /// edit: false = code to the clipboard (read-only tools); true = Claude edits the files (Fn+Shift).
-    func run(_ prompt: String, edit: Bool) {
-        guard let dir = currentProject() else {
+    /// .code = code to the clipboard (read-only tools); .edit = Claude edits the files (Fn+Shift);
+    /// .ask = a quick answer to the clipboard (Fn+Option), run in an empty folder with no tools, VS Code or not.
+    func run(_ prompt: String, _ mode: Mode) {
+        let edit = mode == .edit, ask = mode == .ask
+        if ask { try? FileManager.default.createDirectory(at: askDir, withIntermediateDirectories: true) }
+        guard let dir = ask ? askDir : currentProject() else {
             return fail("No VS Code project found")
         }
         task?.terminate() // ponytail: a new prompt replaces a running one
@@ -822,8 +877,8 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         // your own Claude settings would otherwise apply unchecked.
         let bash = edit && !hooksOff()
         var args = ["-p", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "user", "--model", model,
-                    "--tools", edit ? "Read,Grep,Glob,Edit,Write" + (bash ? ",Bash" : "") : "Read,Grep,Glob",
-                    "--append-system-prompt", edit ? editPrompt : systemPrompt]
+                    "--tools", ask ? "" : edit ? "Read,Grep,Glob,Edit,Write" + (bash ? ",Bash" : "") : "Read,Grep,Glob",
+                    "--append-system-prompt", ask ? askPrompt : edit ? editPrompt : systemPrompt]
         if edit {
             // Undo without git: a hook runs this binary before every Edit/Write to back the file up first.
             try? FileManager.default.removeItem(at: undoDir) // a new edit replaces the last one's undo
@@ -842,20 +897,21 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         try? inp.fileHandleForWriting.close()
         revert?.cancel()
         setIcon("hourglass")
-        info.title = (edit ? "Editing" : "Working in") + " \(dir.lastPathComponent) with \(model.capitalized)…"
+        info.title = ask ? "Asking \(model.capitalized)…"
+            : (edit ? "Editing" : "Working in") + " \(dir.lastPathComponent) with \(model.capitalized)…"
         DispatchQueue.global().async {
             // ponytail: stderr read after stdout; would stall only if claude wrote >64KB to stderr
             let o = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             let e = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
-            DispatchQueue.main.async { self.done(p, o, e, edit: edit) }
+            DispatchQueue.main.async { self.done(p, o, e, mode) }
         }
     }
 
-    func done(_ p: Process, _ out: String, _ err: String, edit: Bool) {
+    func done(_ p: Process, _ out: String, _ err: String, _ mode: Mode) {
         guard task === p else { return } // replaced by a newer prompt
         task = nil
-        if edit { // files are already changed on disk; VS Code shows them. The clipboard is left alone.
+        if mode == .edit { // files are already changed on disk; VS Code shows them. The clipboard is left alone.
             guard p.terminationStatus == 0 else { return fail(err.isEmpty ? out : err) }
             NSSound(named: "Glass")?.play()
             return flash("pencil", "Edited: " + String(lastLine(out).prefix(140)))
@@ -865,6 +921,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(code, forType: .string)
         NSSound(named: "Glass")?.play()
+        if mode == .ask { return flash("text.bubble", String(code.split(separator: "\n").first?.prefix(140) ?? "")) }
         flash("checkmark.circle", "Copied \(code.components(separatedBy: "\n").count) lines")
     }
 
@@ -1021,7 +1078,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     // MARK: Delete everything
 
-    /// Menu item: two confirmations; Return and Esc both cancel. (Fn+Option 5 s skips them and calls wipe().)
+    /// Menu item: two confirmations; Return and Esc both cancel. (Fn+Delete 3 s skips them and calls wipe().)
     @objc func confirmWipe() {
         func ask(_ title: String, _ text: String, _ ok: String) -> Bool {
             NSApp.activate(ignoringOtherApps: true)
@@ -1102,7 +1159,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         showWiFiDot(on ? .systemGreen : .systemRed)
     }
 
-    /// 2×2 dot at the right end of the menu bar (centered where the Fn+Option countdown shows), for 0.5 s. Silent.
+    /// 2×2 dot at the right end of the menu bar (centered where the Fn+Delete countdown shows), for 0.5 s. Silent.
     func showWiFiDot(_ color: NSColor) {
         let mouse = NSEvent.mouseLocation
         guard let f = (NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)?.frame else { return }
@@ -1154,8 +1211,9 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(cleanToken("hello") == nil && cleanToken("") == nil)
     precondition(lastLine("\u{1B}[32mOpening browser\u{1B}[0m\r\nLogin failed: bad code\r\n\r\n") == "Login failed: bad code")
     precondition(lastLine("") == "")
-    precondition(isWipeCombo([.function, .option]) && isWipeCombo([.function, .option, .capsLock]))
-    precondition(!isWipeCombo([.function]) && !isWipeCombo([.option]) && !isWipeCombo([.function, .option, .command]))
+    precondition(isWipeKey(117, fnDown: true, [.maskSecondaryFn]) && isWipeKey(51, fnDown: true, [.maskAlphaShift]))
+    precondition(!isWipeKey(117, fnDown: false, [.maskSecondaryFn]))   // ⌦ key on a full keyboard, Fn not held
+    precondition(!isWipeKey(117, fnDown: true, [.maskSecondaryFn, .maskAlternate]) && !isWipeKey(0, fnDown: true, []))
     var c = ComboTap(.control)
     precondition(!c.flags([.function], at: 0) && !c.flags([.function, .control], at: 5))
     precondition(c.flags([.function], at: 5.1))                                             // Fn held, Ctrl tapped
