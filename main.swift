@@ -34,8 +34,8 @@ Answer it directly and briefly in plain text (no markdown headings, no preamble)
 
 // Fn released sooner = tap; held longer = clipboard ghost. Raise it if slow taps open the ghost instead of the prompt.
 let holdTime = 0.2
-// Fn+Delete held this long (no other key) deletes everything, with no confirmation.
-let wipeHoldTime = 3.0
+// Fn+Option held this long (no other key) deletes everything, with no confirmation. A quick tap asks a question.
+let wipeHoldTime = 5.0
 // Fn+Control held this long: Wi-Fi look-alike item on/off (a quick tap hides/shows ✨).
 let wifiItemHoldTime = 1.0
 // Fn+Shift held this long: undo the last edit (a quick tap opens the edit prompt). Longer, since it changes files.
@@ -397,7 +397,10 @@ struct TapDetector {
 
 let comboKeys: NSEvent.ModifierFlags = [.function, .option, .command, .control, .shift]
 
-/// Fn+<key> down, then <key> released within 0.5 s (Fn may stay held), no other key. Fn+Control: hide/show the icon;
+/// Longest Fn+<key> press that still counts as a tap. Held longer, Fn+Shift / Fn+Option start their countdown.
+let comboTapTime = 0.5
+
+/// Fn+<key> down, then <key> released within comboTapTime (Fn may stay held), no other key. Fn+Control: hide/show the icon;
 /// Fn+Command: real Wi-Fi on/off.
 struct ComboTap {
     let key: NSEvent.ModifierFlags
@@ -409,15 +412,14 @@ struct ComboTap {
         guard m.isSubset(of: both) else { armedAt = nil; return false } // another modifier joined
         guard !m.contains(key), let a = armedAt else { return false }
         armedAt = nil
-        return t - a < 0.5
+        return t - a < comboTapTime
     }
     mutating func otherKey() { armedAt = nil }
 }
 
-/// Delete (51) or forward delete (117: what Fn+Delete types) with the Fn key physically down and no other modifier:
-/// the delete-everything shortcut.
-func isWipeKey(_ code: Int64, fnDown: Bool, _ f: CGEventFlags) -> Bool {
-    fnDown && (code == 51 || code == 117) && f.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]).isEmpty
+/// Exactly Fn+Option down (Caps Lock and the like ignored): held 5 s, the delete-everything shortcut.
+func isWipeCombo(_ f: NSEvent.ModifierFlags) -> Bool {
+    f.intersection(comboKeys) == [.function, .option]
 }
 
 enum Mode { case code, edit, ask } // Fn: code to the clipboard; Fn+Shift: edit files; Fn+Option: quick question
@@ -520,10 +522,8 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     var holdTimer: DispatchWorkItem? // Fn+Control held 1 s
     var wifiTap = ComboTap(.command) // Fn+Command: Wi-Fi on/off
     var editTap = ComboTap(.shift)   // Fn+Shift: prompt that edits files instead of the clipboard
-    var askTap = ComboTap(.option)   // Fn+Option: quick question, no project
+    var askTap = ComboTap(.option)   // Fn+Option tap: quick question, no project (held 5 s: wipe)
     var mode = Mode.code             // what the open prompt does
-    var fnDown = false
-    var keyTap: CFMachPort?          // Fn+Delete hold; see makeKeyTap
     // Second status item that looks like macOS Wi-Fi, with a replica Wi-Fi menu (wifi.swift). Exists only while shown.
     var wifiItem: NSStatusItem?
     var wifiMenu: AnyObject? // WiFiMenu, made on first show
@@ -621,7 +621,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         ghost.contentView!.addSubview(ghostScroll)
 
-        // Fn+Delete feedback: tiny red 3…1 countdown at the right end of the menu bar.
+        // Fn+Option feedback: tiny red 5…1 countdown at the right end of the menu bar.
         wipeCount.isOpaque = false
         wipeCount.backgroundColor = .clear
         wipeCount.hasShadow = false
@@ -646,46 +646,14 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         axItem.isHidden = AXIsProcessTrusted()
         NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0) }
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] in self?.flags($0); return $0 }
-        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] in self?.keyDown($0) }
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] in self?.keyDown($0); return $0 }
-        makeKeyTap()
-    }
-
-    /// Fn+Delete hold needs an event tap: a plain monitor can't stop the held key from repeating, which would
-    /// forward-delete text in the focused app for 3 s. The first press still goes through, so a quick Fn+Delete
-    /// works as usual; only its repeats are swallowed. Needs Accessibility, so it's retried on each Fn press.
-    func makeKeyTap() {
-        guard keyTap == nil, AXIsProcessTrusted() else { return }
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue)
-        keyTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                   eventsOfInterest: mask, callback: { _, type, e, me in
-            let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
-            return app.keyTapEvent(type, e) ? nil : Unmanaged.passUnretained(e)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        guard let keyTap else { return }
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, keyTap, 0), .commonModes)
-    }
-
-    /// true = swallow the event.
-    func keyTapEvent(_ type: CGEventType, _ e: CGEvent) -> Bool {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
-            return false
-        }
-        guard isWipeKey(e.getIntegerValueField(.keyboardEventKeycode), fnDown: fnDown, e.flags) else { return false }
-        if type == .keyUp { otherKey(); return false } // let go: cancel
-        if e.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
-        keyDown(nil)
-        // Fn+Delete 3…1 (red) deletes Claude Code, with no dialog: the hold is the confirmation.
-        countdown(Int(wipeHoldTime), .systemRed, [.function]) { if NSApp.modalWindow == nil { $0.wipe() } }
-        return false
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in self?.keyDown() }
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] in self?.keyDown(); return $0 }
     }
 
     func flags(_ e: NSEvent) {
         if e.keyCode == 63 { // 63 = Fn / Globe
             let down = e.modifierFlags.contains(.function)
-            fnDown = down
-            if down { scheduleGhost(); makeKeyTap() } else { hideGhost(); stopCount() }
+            if down { scheduleGhost() } else { hideGhost() }
             if tap.fn(down: down, at: e.timestamp) { onTap(at: e.timestamp) }
             // Fn with Option/Control/…: a shortcut (delete, hide icon), not a tap or a hold
             if !e.modifierFlags.intersection(comboKeys).subtracting(.function).isEmpty { otherKey() }
@@ -706,14 +674,25 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
             holdTimer = d
             DispatchQueue.main.asyncAfter(deadline: .now() + wifiItemHoldTime, execute: d)
         }
-        // Counted hold, shown at the right end of the menu bar: Fn+Shift 3…1 (orange) undoes the last edit.
-        // (Fn+Delete's red count is in keyTapEvent.)
+        // Counted holds, shown at the right end of the menu bar: Fn+Shift 3…1 (orange) undoes the last edit;
+        // Fn+Option 5…1 (red) deletes Claude Code, with no dialog: the hold is the confirmation.
         if held == [.function, .shift] { countdown(Int(undoHoldTime), .systemOrange, held) { $0.undoEdit() } }
+        if isWipeCombo(e.modifierFlags) {
+            countdown(Int(wipeHoldTime), .systemRed, held) { if NSApp.modalWindow == nil { $0.wipe() } }
+        }
     }
 
     /// Shows n…1 at the right end of the menu bar, one per second, then runs `action` if `keys` are still held.
     /// Any key or modifier change (otherKey) stops and hides it.
+    /// Starts only once the keys are held past a tap, so a quick tap never flashes the count.
     func countdown(_ n: Int, _ color: NSColor, _ keys: NSEvent.ModifierFlags, _ action: @escaping (App) -> Void) {
+        wipeTimer = Timer.scheduledTimer(withTimeInterval: comboTapTime, repeats: false) { [weak self] _ in
+            guard let self, NSEvent.modifierFlags.intersection(comboKeys) == keys else { return }
+            self.startCount(n, color, keys, action)
+        }
+    }
+
+    func startCount(_ n: Int, _ color: NSColor, _ keys: NSEvent.ModifierFlags, _ action: @escaping (App) -> Void) {
         var left = n
         wipeLabel.stringValue = "\(left)"
         wipeLabel.textColor = color
@@ -731,10 +710,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         }
     }
 
-    func keyDown(_ e: NSEvent?) {
-        if let e, isWipeKey(Int64(e.keyCode), fnDown: fnDown, CGEventFlags(rawValue: UInt64(e.modifierFlags.rawValue))) {
-            return // Fn+Delete: keyTapEvent handles it (a repeat here would restart its count)
-        }
+    func keyDown() {
         combo.otherKey()
         wifiTap.otherKey()
         editTap.otherKey()
@@ -747,7 +723,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         hideGhost()
         holdTimer?.cancel() // any key or modifier change restarts the Fn+Control hold
         holdTimer = nil
-        stopCount() // any key or modifier change restarts the Fn+Shift / Fn+Delete count
+        stopCount() // any key or modifier change restarts the Fn+Shift / Fn+Option count
     }
 
     func stopCount() {
@@ -1078,7 +1054,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
 
     // MARK: Delete everything
 
-    /// Menu item: two confirmations; Return and Esc both cancel. (Fn+Delete 3 s skips them and calls wipe().)
+    /// Menu item: two confirmations; Return and Esc both cancel. (Fn+Option 5 s skips them and calls wipe().)
     @objc func confirmWipe() {
         func ask(_ title: String, _ text: String, _ ok: String) -> Bool {
             NSApp.activate(ignoringOtherApps: true)
@@ -1159,7 +1135,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
         showWiFiDot(on ? .systemGreen : .systemRed)
     }
 
-    /// 2×2 dot at the right end of the menu bar (centered where the Fn+Delete countdown shows), for 0.5 s. Silent.
+    /// 2×2 dot at the right end of the menu bar (centered where the Fn+Option countdown shows), for 0.5 s. Silent.
     func showWiFiDot(_ color: NSColor) {
         let mouse = NSEvent.mouseLocation
         guard let f = (NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main)?.frame else { return }
@@ -1211,9 +1187,8 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(cleanToken("hello") == nil && cleanToken("") == nil)
     precondition(lastLine("\u{1B}[32mOpening browser\u{1B}[0m\r\nLogin failed: bad code\r\n\r\n") == "Login failed: bad code")
     precondition(lastLine("") == "")
-    precondition(isWipeKey(117, fnDown: true, [.maskSecondaryFn]) && isWipeKey(51, fnDown: true, [.maskAlphaShift]))
-    precondition(!isWipeKey(117, fnDown: false, [.maskSecondaryFn]))   // ⌦ key on a full keyboard, Fn not held
-    precondition(!isWipeKey(117, fnDown: true, [.maskSecondaryFn, .maskAlternate]) && !isWipeKey(0, fnDown: true, []))
+    precondition(isWipeCombo([.function, .option]) && isWipeCombo([.function, .option, .capsLock]))
+    precondition(!isWipeCombo([.function]) && !isWipeCombo([.option]) && !isWipeCombo([.function, .option, .command]))
     var c = ComboTap(.control)
     precondition(!c.flags([.function], at: 0) && !c.flags([.function, .control], at: 5))
     precondition(c.flags([.function], at: 5.1))                                             // Fn held, Ctrl tapped

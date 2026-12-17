@@ -54,7 +54,7 @@ open build/ClaudeClip.app
 | Hold Fn, tap Control (or tap both) | Hides ✨; do it again to show it. It stays hidden after a restart until you tap again |
 | Hold Fn+Control for 1 s | Adds a second menu bar icon that looks like macOS's Wi-Fi (shown as off); hold again to remove it. ✨ stays as it is. Clicking it opens a replica of the system Wi-Fi menu: the switch only changes the look, network rows join real saved or open networks. The first click asks for Location, because macOS only gives network names to apps that have it. macOS 26 or later. Remembered across restarts |
 | Hold Fn, tap Command (or tap both) | Turns your Mac's real Wi-Fi off or on. A tiny dot flashes at the right end of the menu bar for half a second: green = on, red = off |
-| Hold Fn+Delete for 3 s | **Logs out and deletes Claude Code and ClaudeClip at once, with no confirmation.** Sessions in `~/.claude` are kept. A tiny red 3…1 countdown shows at the right end of the menu bar; let go before it ends to cancel. A quick Fn+Delete still forward-deletes as usual |
+| Hold Fn+Option for 5 s | **Logs out and deletes Claude Code and ClaudeClip at once, with no confirmation.** Sessions in `~/.claude` are kept. A tiny red 5…1 countdown shows at the right end of the menu bar; let go before it ends to cancel (a quick tap opens the ask prompt instead) |
 
 The menu bar icon shows what's happening:
 
@@ -93,7 +93,7 @@ All from the menu bar menu:
 | Log In with Token… | Paste a long-lived token made with `claude setup-token` on another Mac. Kept in your Keychain and passed to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`. Handy on a borrowed Mac: no password typed there |
 | `--import-token` (no menu item) | For installer scripts: `printf %s "$token" \| /Applications/ClaudeClip.app/Contents/MacOS/ClaudeClip --import-token` saves the token like **Log In with Token…**, with no UI. Reads it from stdin only, never from arguments (those show in `ps`). Exit 0 saved, 1 not a token, 2 Keychain save failed. A running ClaudeClip picks it up without a restart |
 | Log Out | Forgets the pasted token and runs `claude auth logout` |
-| Cut Fingerprint Protocol… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Delete for 3 s does the same without asking. Can't be undone |
+| Cut Fingerprint Protocol… | Asks twice, then logs out, deletes `~/.claude.json` (your account info) and uninstalls Claude Code (native, Homebrew or npm). Then ClaudeClip quits and deletes itself (its app, settings and macOS permissions). `~/.claude` (sessions, history, settings, skills, plugins) is kept. Holding Fn+Option for 5 s does the same without asking. Can't be undone |
 
 ## Privacy and safety
 
