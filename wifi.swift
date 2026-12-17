@@ -80,6 +80,7 @@ class WiFi: NSObject, CLLocationManagerDelegate, CWEventDelegate {
 
     /// Joins a saved or open network; networksetup takes saved passwords from the system keychain.
     func join(_ ssid: String) {
+        WiFiSwitch.cancelRejoin() // picked here: stop Fn+Command's rejoin of another network
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         p.arguments = ["-setairportnetwork", iface?.interfaceName ?? "en0", ssid]
@@ -90,6 +91,83 @@ class WiFi: NSObject, CLLocationManagerDelegate, CWEventDelegate {
     /// the name is the first saved network that looks like an iPhone hotspot. nil hides the section.
     var hotspot: (name: String, bars: Double, tech: String, charge: CGFloat)? {
         saved.first { $0.contains("iPhone") }.map { ($0, 1, "4G", 0.74) }
+    }
+}
+
+// MARK: - Fn+Command switch
+
+/// Real Wi-Fi on/off (Fn+Command). "Off" remembers the network it was on; "on" rejoins that one right away, then
+/// again every 5 s for up to 30 s until connected to it: macOS auto-join alone is slow and may pick another saved
+/// network. Without Location permission (or not connected) there's nothing to remember and auto-join picks, as before.
+/// Blocking: call toggle() off the main thread, one at a time. The rejoin runs on its own thread.
+final class WiFiSwitch {
+    private static let lock = NSLock()
+    private static var before: String?        // network at the last "off"
+    private static var running: WiFiSwitch?   // the rejoin in progress
+    private let ssid: String
+    private var stopped = false
+    private var proc: Process?
+
+    private init(_ ssid: String) { self.ssid = ssid }
+
+    /// The new power state; nil = no Wi-Fi on this Mac.
+    static func toggle(timeout: Double = 30, every: Double = 5) throws -> Bool? {
+        guard let i = CWWiFiClient.shared().interface() else { return nil }
+        let on = !i.powerOn()
+        let was = cancelRejoin() // any switch stops a rejoin still running
+        if !on { lock.lock(); before = i.ssid() ?? was; lock.unlock() } // off mid-rejoin: still that network
+        try i.setPower(on)
+        lock.lock(); let target = on ? before : nil; lock.unlock()
+        if let target {
+            let r = WiFiSwitch(target)
+            lock.lock(); running = r; lock.unlock()
+            Thread.detachNewThread { r.rejoin(i, timeout, every) }
+        }
+        return on
+    }
+
+    /// Stops the rejoin in progress, if any (its networksetup too). Returns the network it was after.
+    @discardableResult static func cancelRejoin() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let r = running else { return nil }
+        running = nil
+        r.stopped = true
+        r.proc?.terminate()
+        return r.ssid
+    }
+
+    private var live: Bool { WiFiSwitch.lock.lock(); defer { WiFiSwitch.lock.unlock() }; return !stopped }
+
+    private func rejoin(_ i: CWInterface, _ timeout: Double, _ every: Double) {
+        let connected = { i.rssiValue() != 0 && i.ssid() == self.ssid }
+        var n = 0
+        while !i.powerOn(), n < 15 { Thread.sleep(forTimeInterval: 0.2); n += 1 } // radio on: max 3 s
+        let end = Date().addingTimeInterval(timeout)
+        while live, Date() < end, !connected() {
+            join(i.interfaceName ?? "en0")
+            let next = min(Date().addingTimeInterval(every), end)
+            while live, Date() < next, !connected() { Thread.sleep(forTimeInterval: 0.25) }
+        }
+        // Done, connected or not: after 30 s macOS auto-join keeps trying by itself.
+        WiFiSwitch.lock.lock()
+        if WiFiSwitch.running === self { WiFiSwitch.running = nil }
+        WiFiSwitch.lock.unlock()
+    }
+
+    /// networksetup, waited for, so two joins never overlap. Output dropped: it can contain the network name.
+    private func join(_ name: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        p.arguments = ["-setairportnetwork", name, ssid]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        WiFiSwitch.lock.lock()
+        let ok = !stopped && (try? p.run()) != nil
+        if ok { proc = p }
+        WiFiSwitch.lock.unlock()
+        guard ok else { return }
+        p.waitUntilExit()
+        WiFiSwitch.lock.lock(); proc = nil; WiFiSwitch.lock.unlock()
     }
 }
 

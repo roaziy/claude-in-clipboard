@@ -529,6 +529,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     var wifiMenu: AnyObject? // WiFiMenu, made on first show
     var wifiIcon: AnyObject? // WiFiIcon
     var lastTap = 0.0
+    let wifiQueue = DispatchQueue(label: "local.claudeclip.wifi") // Fn+Command switches, one at a time
     var task: Process?
     var loginTask: Process?
     var revert: DispatchWorkItem?
@@ -1128,11 +1129,18 @@ final class App: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSWindowD
     }
 
     /// Fn+Command: the real Wi-Fi radio. Feedback is only a green/red dot, no icon change or sound.
+    /// Fn+Command, off the main thread and in order (WiFiSwitch blocks); "on" also rejoins the last network.
     func toggleWiFi() {
-        guard let i = CWWiFiClient.shared().interface() else { return fail("Wi-Fi: no Wi-Fi on this Mac") }
-        let on = !i.powerOn()
-        do { try i.setPower(on) } catch { return fail("Wi-Fi: " + error.localizedDescription) }
-        showWiFiDot(on ? .systemGreen : .systemRed)
+        wifiQueue.async {
+            let r = Result { try WiFiSwitch.toggle() }
+            DispatchQueue.main.async {
+                switch r {
+                case .success(let on?): self.showWiFiDot(on ? .systemGreen : .systemRed)
+                case .success(nil): self.fail("Wi-Fi: no Wi-Fi on this Mac")
+                case .failure(let e): self.fail("Wi-Fi: " + e.localizedDescription)
+                }
+            }
+        }
     }
 
     /// 2×2 dot at the right end of the menu bar (centered where the Fn+Option countdown shows), for 0.5 s. Silent.
